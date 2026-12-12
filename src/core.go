@@ -400,6 +400,16 @@ func projectName(d Snapshot, e Entry) string {
 }
 func status(s Store) map[string]any {
 	result := map[string]any{"running": false}
+	if rep, ok := s.cachedAttribution(); ok && rep.AutoAttributedSecs > 0 {
+		result["auto_attributed"] = true
+		result["auto_hours"] = tempoRound2(float64(rep.AutoAttributedSecs) / 3600.0)
+		result["auto_clients"] = len(rep.Clients)
+		result["zero_manual_timer_pct"] = rep.ZeroManualTimerPct
+		result["blended_margin_pct"] = rep.BlendedMarginPct
+		if len(rep.Clients) > 0 {
+			result["auto_top_client"] = rep.Clients[0].Company
+		}
+	}
 	if s.token() == "" {
 		result["error"] = "Click to connect Toggl"
 		return result

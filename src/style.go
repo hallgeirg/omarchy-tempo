@@ -139,8 +139,11 @@ func meter(n, total int64, width int) string {
 	return color(strings.Repeat(icon("━", "="), filled), green) + color(strings.Repeat(icon("┄", "-"), max(0, width-filled)), muted)
 }
 func shortcutLine(width int) string {
-	actions := [][2]string{{"N", "new"}, {"P", "projects"}, {"S", "stop"}, {"Enter", "start"}, {"Tab", "switch"}, {"T", "style"}, {"?", "help"}, {"Q", "quit"}}
-	if width < 85 {
+	actions := [][2]string{{"N", "new"}, {"P", "projects"}, {"M", "margins"}, {"S", "stop"}, {"Enter", "start"}, {"Tab", "switch"}, {"T", "style"}, {"?", "help"}, {"Q", "quit"}}
+	if width < 96 {
+		actions = [][2]string{{"N", "new"}, {"P", "projects"}, {"M", "margins"}, {"Enter", "start"}, {"T", "style"}, {"?", "help"}, {"Q", "quit"}}
+	}
+	if width < 76 {
 		actions = [][2]string{{"N", "new"}, {"P", "projects"}, {"Enter", "start"}, {"T", "style"}, {"?", "help"}, {"Q", "quit"}}
 	}
 	var parts []string
@@ -151,11 +154,11 @@ func shortcutLine(width int) string {
 }
 func (m model) helpView() string {
 	body := color("MAKE EVERY KEYSTROKE COUNT", cyan) + "\n\n"
-	for _, row := range [][2]string{{"P / /", "Browse all projects · type to search"}, {"Ctrl+P", "Search projects while editing a timer"}, {"N", "Create a timer · workspace, project, tags, billing"}, {"S", "Stop the current Toggl timer"}, {"Enter", "Start selected saved timer / repeat recent entry"}, {"F / E", "Save a timer / edit selected saved timer"}, {"Delete", "Remove a local saved timer"}, {"Tab / arrows", "Switch lists; Up/Down or J/K selects a row"}, {"PgUp / PgDn", "Move ten rows · Home/End jumps to first/last"}, {"T", "Cycle Theme / Neon / Gradient / Make More"}, {"R / A", "Sync Toggl / connect account"}, {"X", "Export cached entries as CSV"}, {"Q", "Quit · your timer keeps running"}} {
+	for _, row := range [][2]string{{"P / /", "Browse all projects · type to search"}, {"M", "Client & margin attribution (zero manual timers)"}, {"Ctrl+P", "Search projects while editing a timer"}, {"N", "Create a timer · workspace, project, tags, billing"}, {"S", "Stop the current Toggl timer"}, {"Enter", "Start selected saved timer / repeat recent entry"}, {"F / E", "Save a timer / edit selected saved timer"}, {"Delete", "Remove a local saved timer"}, {"Tab / arrows", "Switch lists; Up/Down or J/K selects a row"}, {"PgUp / PgDn", "Move ten rows · Home/End jumps to first/last"}, {"T", "Cycle Theme / Neon / Gradient / Make More"}, {"R / A", "Sync Toggl / connect account"}, {"X", "Export cached entries as CSV"}, {"Q", "Quit · your timer keeps running"}} {
 		body += fmt.Sprintf("%-15s %s\n", row[0], row[1])
 	}
 	body += "\n" + color("Preferences: ~/.config/omarchy-tempo/preferences.json", muted) + "\n" + color("? or Esc closes help", cyan)
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, panel("? FIELD GUIDE", body, min(76, m.width-2), 20, violet))
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, panel("? FIELD GUIDE", body, min(76, m.width-2), 21, violet))
 }
 
 func (m *model) styleInputs() {
