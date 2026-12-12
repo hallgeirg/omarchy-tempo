@@ -119,6 +119,7 @@ type model struct {
 	form                         Entry
 	workspaceIndex, projectIndex int
 	projects                     []Named
+	attribution                  *AttributionReport
 }
 
 func initial(demo bool) model {
@@ -281,6 +282,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.cursor >= len(m.data.Entries) && m.focus == 1 {
 			m.cursor = max(0, len(m.data.Entries)-1)
 		}
+	case attributionMsg:
+		m.busy = false
+		m.failed = v.err != nil
+		if v.err != nil {
+			m.notice = v.err.Error()
+			return m, nil
+		}
+		rep := v.report
+		m.attribution = &rep
+		if v.pushed {
+			if v.dedup {
+				m.notice = "Attribution already synced to Startside"
+			} else {
+				m.notice = "Attribution pushed to Startside"
+			}
+		} else {
+			m.notice = fmt.Sprintf("Attributed %.1fh across %d clients", float64(rep.AttributedSecs)/3600.0, len(rep.Clients))
+		}
 	case tea.KeyMsg:
 		key := v.String()
 		if key == "ctrl+c" {
@@ -288,6 +307,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.mode == "projects" {
 			cmd := m.projectsUpdate(v)
+			return m, cmd
+		}
+		if m.mode == "attribution" {
+			cmd := m.attributionUpdate(v)
 			return m, cmd
 		}
 		if m.mode != "" && m.mode != "account" && m.mode != "help" && key == "ctrl+p" {
@@ -330,6 +353,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "p", "/":
 			m.openProjects("", Entry{})
 			return m, textinput.Blink
+		case "m":
+			return m, m.openAttribution()
 		case "?":
 			m.mode = "help"
 		case "q":
@@ -647,6 +672,9 @@ func (m model) view() string {
 	if m.mode == "projects" {
 		return m.projectsView()
 	}
+	if m.mode == "attribution" {
+		return m.attributionView()
+	}
 	if m.mode == "help" {
 		return m.helpView()
 	}
@@ -886,10 +914,25 @@ func demoSnapshot() (Snapshot, []Entry) {
 	return d, saved
 }
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "status" {
-		b, _ := json.Marshal(status(defaultStore()))
-		fmt.Println(string(b))
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "status":
+			b, _ := json.Marshal(status(defaultStore()))
+			fmt.Println(string(b))
+			return
+		case "attribute":
+			if err := runAttributeCLI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "Tempo:", err)
+				os.Exit(1)
+			}
+			return
+		case "track":
+			if err := runTrackCLI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "Tempo:", err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 	newTimer := flag.Bool("new", false, "Open a new timer form")
 	projects := flag.Bool("projects", false, "Open the searchable project explorer")
