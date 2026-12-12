@@ -130,8 +130,8 @@ func TestAdjacentProximityIsBoundedAndPrivateActivityNeverOverrides(t *testing.T
 		Schema:      startsideContextSchema,
 		GeneratedAt: base.Format(time.RFC3339),
 		Clients: []StartsideClient{
-			{ClientKey: "acme-as", Company: "Acme AS", CompanyDomain: "acme.no", Domains: []string{"acme.no"}, AmountNok: 100000},
-			{ClientKey: "beta-as", Company: "Beta AS", CompanyDomain: "beta.no", Domains: []string{"beta.no"}, AmountNok: 100000},
+			{ClientKey: "acme-as", Company: "Acme AS", CompanyDomain: "acme.no", Domains: []string{"acme.no"}, AmountNok: 100000, Keywords: []string{"acme"}},
+			{ClientKey: "beta-as", Company: "Beta AS", CompanyDomain: "beta.no", Domains: []string{"beta.no"}, AmountNok: 100000, Keywords: []string{"beta"}},
 		},
 		Meetings: []StartsideMeeting{
 			{
@@ -325,8 +325,8 @@ func TestOverlapPriorityMatchesStartsideAndHamiltonRoundingPreventsInflation(t *
 		Schema:      startsideContextSchema,
 		GeneratedAt: base.Format(time.RFC3339),
 		Clients: []StartsideClient{
-			{ClientKey: "acme-as", Company: "Acme AS", CompanyDomain: "acme.no", Domains: []string{"acme.no"}, AmountNok: 100000},
-			{ClientKey: "beta-as", Company: "Beta AS", CompanyDomain: "beta.no", Domains: []string{"beta.no"}, AmountNok: 100000},
+			{ClientKey: "acme-as", Company: "Acme AS", CompanyDomain: "acme.no", Domains: []string{"acme.no"}, AmountNok: 100000, Keywords: []string{"acme"}},
+			{ClientKey: "beta-as", Company: "Beta AS", CompanyDomain: "beta.no", Domains: []string{"beta.no"}, AmountNok: 100000, Keywords: []string{"beta"}},
 		},
 		// Earlier internal meeting overlaps customer meeting: customer meeting must win (matching Startside).
 		Meetings: []StartsideMeeting{
@@ -350,5 +350,31 @@ func TestOverlapPriorityMatchesStartsideAndHamiltonRoundingPreventsInflation(t *
 	rep2 := ComputeAttribution(feed, nil, Snapshot{}, &StartsideContext{Schema: startsideContextSchema, Clients: ctx.Clients}, 0, base.Add(time.Minute))
 	if rep2.AttributedSecs != 1 {
 		t.Fatalf("expected 500ms + 500ms across two clients to sum to 1s total, got %d", rep2.AttributedSecs)
+	}
+
+	// Overlapping redacted local sample during a reported Workweek interval must stay unattributed,
+	// and observed Idle during a scheduled customer meeting must remain Idle (not billed to client).
+	feed3 := &WorkweekFeed{
+		Schema: workweekFeedSchema, ParticipantApproved: true,
+		Intervals: []WorkweekInterval{
+			{ID: "rep1", StartMs: base.UnixMilli(), EndMs: base.Add(20 * time.Minute).UnixMilli(), Category: "Preparation", Label: "Acme prep", Source: "reported"},
+			{ID: "idle1", StartMs: base.Add(20 * time.Minute).UnixMilli(), EndMs: base.Add(50 * time.Minute).UnixMilli(), Category: "Idle", Label: "Away", Source: "observed"},
+		},
+	}
+	local3 := []LocalActivitySample{
+		{Start: base.Add(5 * time.Minute), End: base.Add(15 * time.Minute), App: "com.1password.1password", Label: "Vault", Category: "Administration"},
+	}
+	ctx3 := &StartsideContext{
+		Schema:  startsideContextSchema,
+		Clients: ctx.Clients,
+		Meetings: []StartsideMeeting{
+			{ID: "m-cal", Title: "Acme Sync", Company: "Acme AS", ClientKey: "acme-as", Start: base.Add(20 * time.Minute).Format(time.RFC3339), End: base.Add(50 * time.Minute).Format(time.RFC3339)},
+		},
+	}
+	rep3 := ComputeAttribution(feed3, local3, Snapshot{}, ctx3, 0, base.Add(2*time.Hour))
+	// 10m non-redacted reported prep (600s) attributed; 10m redacted overlap (600s) unattributed; 30m observed idle (1800s) stays Idle!
+	if rep3.AttributedSecs != 600 || rep3.UnattributedSecs != 600 || rep3.IdleSecs != 1800 {
+		t.Fatalf("expected attributed=600 unattr=600 idle=1800, got attributed=%d unattr=%d idle=%d",
+			rep3.AttributedSecs, rep3.UnattributedSecs, rep3.IdleSecs)
 	}
 }

@@ -683,7 +683,9 @@ func ComputeAttribution(
 				prio = 1
 			}
 			if iv.Category == "Idle" {
-				prio = 6
+				// Observed idle outranks synthetic calendar_inferred (prio 6) so explicit
+				// inactivity never bills a client via calendar fallback.
+				prio = 5
 			}
 			host := normalizeHost(iv.BrowserHost)
 			redacted := iv.HostRedacted
@@ -725,7 +727,7 @@ func ComputeAttribution(
 		}
 		prio := 3
 		if ls.Category == "Idle" {
-			prio = 6
+			prio = 5
 		}
 		host := normalizeHost(ls.BrowserHost)
 		redacted := ls.HostRedacted
@@ -798,7 +800,7 @@ func ComputeAttribution(
 		segments = append(segments, activitySegment{
 			startMs:  pm.startMs,
 			endMs:    pm.endMs,
-			priority: 5,
+			priority: 6,
 			source:   "calendar_inferred",
 			category: "Meetings",
 			label:    pm.meeting.Title,
@@ -1008,15 +1010,23 @@ func ComputeAttribution(
 		})
 		primary := active[0]
 
-		if primary.category == "Idle" {
-			idleMs += durMs
+		// If ANY overlapping active segment is redacted private activity (password manager,
+		// sensitive host), keep the slice unattributed regardless of higher-priority segments
+		// (e.g. a reported interval or scheduled customer meeting).
+		var redactedSeg *activitySegment
+		for idx := range active {
+			if active[idx].hostRedacted {
+				redactedSeg = &active[idx]
+				break
+			}
+		}
+		if redactedSeg != nil {
+			recordUnattr(redactedSeg.label, "", "", redactedSeg.source, "redacted_private_context", durMs)
 			continue
 		}
 
-		// Redacted private activity (password managers, sensitive hosts) MUST remain unattributed
-		// even if it occurs during a scheduled customer meeting.
-		if primary.hostRedacted {
-			recordUnattr(primary.label, "", "", primary.source, "redacted_private_context", durMs)
+		if primary.category == "Idle" {
+			idleMs += durMs
 			continue
 		}
 
