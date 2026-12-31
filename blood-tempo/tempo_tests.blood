@@ -415,7 +415,7 @@ test "ports and addresses are checked as browsers check them" {
         "https://xn--.no", "https://xn--a.no", "https://xn--gmail-.com", "https://xn---x.no", "https://acme.xn--99999999999999999999",
         "https://\u{301}acme.no", "https://acme\u{378}.no", "https://\u{5D0}1a.no",
         "https://example.com\u{A0}", "\u{A0}https://example.com", "https://example.com\u{2003}",
-        "https://example.com\u{B}", "\u{A0}",
+        "https://example.com\u{B}", "\u{A0}", "\u{212A}://example.com", "\u{130}://example.com",
     ] {
         assert blood_tempo.redaction.normalize_host(bad).is_none()
         assert clean("Chrome", bad, "Private title") == .{ app: "Chrome", label: "Redacted browser activity", redacted: true }

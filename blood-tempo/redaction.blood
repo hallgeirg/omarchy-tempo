@@ -142,13 +142,21 @@ priv fn is_port(s: str) -> bool {
 /// Schemes that browsers accept with any number of slashes.
 priv const WEB_SCHEMES: [str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
 
-/// Whether `s`, already lowered, is a valid RFC 3986 / WHATWG URL scheme (`[a-z][a-z0-9+.-]*`).
+priv fn ascii_lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(ascii_lower_byte(s.byte(i))) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Whether `s`, before Unicode case conversion, is an RFC 3986 / WHATWG ASCII URL scheme.
 priv fn is_scheme(s: str) -> bool {
     if s.is_empty() { return false }
-    let first = s.byte(0)
+    let first = ascii_lower_byte(s.byte(0))
     if first < 97 || first > 122 { return false }
     for i in 1..s.len() {
-        let b = s.byte(i)
+        let b = ascii_lower_byte(s.byte(i))
         if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
             return false
         }
@@ -167,8 +175,9 @@ priv fn without_scheme(s: str) -> Option<str> {
     if slashes == 2 {
         return if is_scheme(s[0..end]) { .Some(rest[2..rest.len()].clone()) } else { .None }
     }
+    let scheme = ascii_lower(s[0..end])
     let web = false
-    for scheme in WEB_SCHEMES { if s[0..end] == scheme { web = true } }
+    for known in WEB_SCHEMES { if scheme == known { web = true } }
     // Without slashes this can still be a host and a port, as in "acme.no:443".
     if web || slashes > 2 { .None } else { .Some(s.clone()) }
 }
@@ -332,12 +341,13 @@ priv fn trim_ascii_ws(s: str) -> str {
 }
 
 pub fn normalize_host(raw: str) -> Option<str> {
-    let given = lower(trim_ascii_ws(raw))
-    if given.is_empty() { return .Some("") }
-    let .Some(s) = without_scheme(given) else { return .None }
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() { return .Some("") }
+    let .Some(after_scheme) = without_scheme(trimmed) else { return .None }
+    let s = lower(after_scheme)
     s = cut_at_any(s, "/\\?#")
     // Browsers refuse a user name or a port in a file URL.
-    let is_file = given.starts_with("file:")
+    let is_file = ascii_lower(trimmed).starts_with("file:")
     if s.contains("@") {
         if is_file { return .None }
         let at = std.text.rfind(s, "@") catch { NotFound { .. } => 0 }

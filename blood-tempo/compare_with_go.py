@@ -804,12 +804,13 @@ def safe_host(raw):
     if not text:
         return ""
     match = re.match(r"([^:/\\?#@\[%]+):([/\\]*)", text)
-    in_file = bool(match) and match.group(1).lower() == "file"
+    raw_scheme = match.group(1) if match else ""
+    ascii_scheme = raw_scheme.lower() if raw_scheme.isascii() else ""
+    in_file = bool(match) and ascii_scheme == "file"
     if match:
-        scheme = match.group(1).lower()
-        web = scheme in ("http", "https", "ws", "wss", "ftp", "file")
+        web = ascii_scheme in ("http", "https", "ws", "wss", "ftp", "file")
         if len(match.group(2)) == 2:
-            if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", raw_scheme):
                 return None
             text = text[match.end() :]
         elif web or match.group(2)[2:]:
@@ -984,8 +985,9 @@ def child_env(work):
 def caller_modcache(go):
     """Resolves the caller's module cache through `go env GOMODCACHE`, including any `GOENV` file."""
     result = subprocess.run([go, "env", "GOMODCACHE"], capture_output=True, text=True, check=False)
-    if result.returncode == 0 and result.stdout.strip():
-        return Path(result.stdout.strip())
+    out = result.stdout.rstrip("\r\n")
+    if result.returncode == 0 and out:
+        return Path(out)
     gopath = os.environ.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
     return Path(os.environ.get("GOMODCACHE") or Path(gopath) / "pkg/mod")
 
