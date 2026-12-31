@@ -256,7 +256,10 @@ pub fn split_days(tz: time.TimeZone, start_ns: i64, end_ns: i64) -> Vec<DaySegme
 /// A date that comes back has two segments, and rounding each one down could lose a second. The
 /// seconds left over go to the largest fractions, and to the earlier segment in a tie.
 pub fn counted_seconds(segments: Vec<DaySegment>, now_ns: i64) -> Vec<i64> {
-    let spans = segments.map { s => std.num.max(std.num.min(s.end_ns, now_ns) - s.start_ns, 0) }
+    let spans = segments.map { s =>
+        let end = std.num.min(s.end_ns, now_ns)
+        if end <= s.start_ns { 0 } else { end - s.start_ns }
+    }
     let out = spans.map { ns => ns / NS_PER_SEC }
     let by_day: Map<i64, Vec<u64>> = Map.new()
     for i in 0..segments.len() {

@@ -391,6 +391,7 @@ test "ports and addresses are checked as browsers check them" {
         ("https://0x.no", "0x.no"), ("https://acme.0xg", "acme.0xg"), ("file://acme.no/x", "acme.no"),
         ("https://xn--blbr-roah.no", "xn--blbr-roah.no"), ("https://XN--Mller-KVA.no/", "xn--mller-kva.no"),
         ("https://xn--e1afmkfd.xn--80akhbyknj4f", "xn--e1afmkfd.xn--80akhbyknj4f"),
+        ("https://example.com/a\u{A0}", "example.com"),
     ]
     for c in good {
         assert blood_tempo.redaction.normalize_host(c.0) == .Some(c.1.clone())
@@ -413,6 +414,8 @@ test "ports and addresses are checked as browsers check them" {
         "file://acme.no:80/x", "file://me@acme.no/x", "file://[::1]:80/x",
         "https://xn--.no", "https://xn--a.no", "https://xn--gmail-.com", "https://xn---x.no", "https://acme.xn--99999999999999999999",
         "https://\u{301}acme.no", "https://acme\u{378}.no", "https://\u{5D0}1a.no",
+        "https://example.com\u{A0}", "\u{A0}https://example.com", "https://example.com\u{2003}",
+        "https://example.com\u{B}", "\u{A0}",
     ] {
         assert blood_tempo.redaction.normalize_host(bad).is_none()
         assert clean("Chrome", bad, "Private title") == .{ app: "Chrome", label: "Redacted browser activity", redacted: true }
@@ -933,6 +936,17 @@ test "a complaint names the field and never repeats the input" {
             let said = complaint(c.0, c.1)
             assert said.contains(c.2)
             assert !said.contains("s3cret") && !said.contains("example")
+        }
+    }
+}
+
+test "future segments centuries ahead of now count zero without overflowing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for now in ["1700-01-01T00:00:00Z", "1800-01-01T00:00:00Z"] {
+            let payload = "{\"timezone\":\"UTC\",\"now\":\"$now\",\"entries\":[{\"id\":1,\"start\":\"2200-01-01T00:00:00Z\",\"duration\":1}]}"
+            let out = blood_tempo.split_day(payload)?
+            assert out.contains("\"countedSeconds\":0")
+            assert out.contains("\"weekSeconds\":0")
         }
     }
 }

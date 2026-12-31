@@ -142,6 +142,20 @@ priv fn is_port(s: str) -> bool {
 /// Schemes that browsers accept with any number of slashes.
 priv const WEB_SCHEMES: [str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
 
+/// Whether `s`, already lowered, is a valid RFC 3986 / WHATWG URL scheme (`[a-z][a-z0-9+.-]*`).
+priv fn is_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if first < 97 || first > 122 { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+            return false
+        }
+    }
+    true
+}
+
 /// `s` after its `scheme://`, or all of `s` when it names no scheme. Browsers read `\` as `/`
 /// and accept web addresses with too few or too many slashes. Those give `.None`.
 priv fn without_scheme(s: str) -> Option<str> {
@@ -150,7 +164,9 @@ priv fn without_scheme(s: str) -> Option<str> {
     let rest = s[end + 1..s.len()].clone()
     let slashes: u64 = 0
     while slashes < rest.len() && (rest.byte(slashes) == 47 || rest.byte(slashes) == 92) { slashes += 1 }
-    if slashes == 2 { return .Some(rest[2..rest.len()].clone()) }
+    if slashes == 2 {
+        return if is_scheme(s[0..end]) { .Some(rest[2..rest.len()].clone()) } else { .None }
+    }
     let web = false
     for scheme in WEB_SCHEMES { if s[0..end] == scheme { web = true } }
     // Without slashes this can still be a host and a port, as in "acme.no:443".
@@ -309,8 +325,14 @@ priv fn is_punycode(s: str) -> bool {
 ///
 /// Go cuts at the first `:` and compares the rest as it stands. It therefore misses
 /// `https://me:token@mail.google.com`, `https://%6dail.google.com` and `https://mail.google.com\x`.
+/// Trims only ASCII spaces, tabs, CR and LF. Unicode spaces such as U+00A0 invalidate a URL
+/// authority in browsers, so `normalize_host` must see and reject them.
+priv fn trim_ascii_ws(s: str) -> str {
+    std.text.trim_bytes(s, { b => b == 32 || b == 9 || b == 10 || b == 13 })
+}
+
 pub fn normalize_host(raw: str) -> Option<str> {
-    let given = lower(trim(raw))
+    let given = lower(trim_ascii_ws(raw))
     if given.is_empty() { return .Some("") }
     let .Some(s) = without_scheme(given) else { return .None }
     s = cut_at_any(s, "/\\?#")

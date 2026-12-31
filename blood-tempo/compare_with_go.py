@@ -800,14 +800,17 @@ def safe_host(raw):
 
     Written apart from redaction.blood, so that a mistake there shows up as a difference.
     """
-    text = raw.strip()
+    text = raw.strip(" \t\r\n")
     if not text:
         return ""
     match = re.match(r"([^:/\\?#@\[%]+):([/\\]*)", text)
     in_file = bool(match) and match.group(1).lower() == "file"
     if match:
-        web = match.group(1).lower() in ("http", "https", "ws", "wss", "ftp", "file")
+        scheme = match.group(1).lower()
+        web = scheme in ("http", "https", "ws", "wss", "ftp", "file")
         if len(match.group(2)) == 2:
+            if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+                return None
             text = text[match.end() :]
         elif web or match.group(2)[2:]:
             return None
@@ -883,13 +886,14 @@ def known_differences():
         ("an escaped letter in a sensitive host", "https://%6dail.google.com/path"),
         ("a backslash after a sensitive host", "https://mail.google.com\\path"),
         ("a port that no browser accepts", "https://example.com:65536"),
+        ("a non-breaking space after the host", "https://example.com\u00a0"),
     ):
         row = [activity(base, 0, 30, "Chrome", host, "Offer to Acme", "Research")]
         yield (
             what + ": Go keeps the page title",
             Case("spelling", "redact", row),
             lambda out: (out[0].get("browserHost", ""), out[0]["label"]),
-            (host.split("/")[2].split(":")[0], "Offer to Acme"),
+            (host.split("/")[2].split(":")[0].strip(), "Offer to Acme"),
             ("", REDACTED_BROWSER),
         )
     row = activity(base, 0, 30, "Chrome", "acme.no", "Offer to Acme", "Research", hostRedacted=True)
@@ -977,13 +981,21 @@ def child_env(work):
     return env
 
 
-def seed_module_cache(go_sum, target):
+def caller_modcache(go):
+    """Resolves the caller's module cache through `go env GOMODCACHE`, including any `GOENV` file."""
+    result = subprocess.run([go, "env", "GOMODCACHE"], capture_output=True, text=True, check=False)
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    gopath = os.environ.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
+    return Path(os.environ.get("GOMODCACHE") or Path(gopath) / "pkg/mod")
+
+
+def seed_module_cache(go, go_sum, target):
     """Copies the downloads that `go_sum` lists from the caller's module cache to `target`.
 
     Go unpacks them there and checks them against go.sum. The caller's cache is only read.
     """
-    gopath = os.environ.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
-    source = Path(os.environ.get("GOMODCACHE") or Path(gopath) / "pkg/mod")
+    source = caller_modcache(go)
     for line in go_sum.read_text(encoding="utf-8").splitlines():
         module, version, _ = line.split()
         only_mod = version.endswith("/go.mod")
@@ -1032,7 +1044,7 @@ def build_harness(go, work):
     (package / "parity_test.go").write_text(HARNESS, encoding="utf-8")
     binary = work / "go-harness"
     env = child_env(work)
-    modules = seed_module_cache(package / "go.sum", Path(env["GOMODCACHE"]))
+    modules = seed_module_cache(go, package / "go.sum", Path(env["GOMODCACHE"]))
     command = [go, "test", "-c", "-buildvcs=false", "-trimpath", "-o", str(binary), "."]
     result = subprocess.run(command, cwd=str(package), env=env, capture_output=True, text=True, check=False)
     if result.returncode:
