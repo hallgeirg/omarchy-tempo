@@ -4,7 +4,7 @@ namespace blood_tempo.tests
 priv const HOUR: i64 = 3600
 priv const NS: i64 = 1_000_000_000
 
-priv fn at(s: str) -> i64 fails { blood_tempo.core.Invalid } { blood_tempo.core.parse_instant(s)? }
+priv fn at(s: str) -> i64 fails { blood_tempo.core.Invalid } { blood_tempo.core.parse_instant("test", s)? }
 
 priv fn entry(start_ns: i64, duration: i64) -> blood_tempo.core.Entry {
     blood_tempo.core.Entry { start_ns, duration }
@@ -55,12 +55,29 @@ test "Oslo days are 23 and 25 hours long when the clocks change" {
     }
 }
 
+test "a running entry counts nothing before it starts, and is refused when it is too long" {
+    let early = at("1800-01-01T00:00:00Z")?
+    let late = at("2200-01-01T00:00:00Z")?
+    assert blood_tempo.core.elapsed(entry(late, -1), early)? == 0
+    assert blood_tempo.core.elapsed(entry(early, -1), early)? == 0
+    assert blood_tempo.core.stop_ns(entry(late, -1), early)? == late
+    assert refused(entry(early, -1), late)
+    assert refused(entry(-blood_tempo.core.MAX_INSTANT_NS, -1), blood_tempo.core.MAX_INSTANT_NS)
+    assert !refused(entry(early, -1), at("2050-01-01T00:00:00Z")?)
+    let ahead = blood_tempo.core.daily(time.TimeZone.utc(), [entry(late, -1)], early)?
+    assert ahead.week_seconds == 0
+    let input = blood_tempo.attribution.Input { now_ns: late, entries: [entry(early, -1)] }
+    assert (try { let _ = blood_tempo.attribution.compute(input)?; false } catch { blood_tempo.core.Invalid { .. } => true })
+    let future = blood_tempo.attribution.compute(.{ now_ns: early, entries: [entry(late, -1)] })?
+    assert future.total_seconds == 0
+}
+
 test "an entry over midnight counts on both days, and a running one up to now" {
     let start = at("2026-10-02T00:00:00Z")?
     let e = entry(start - HOUR * NS, 7200)
     assert blood_tempo.core.overlap(e, start, start + 24 * HOUR * NS, start + 3 * HOUR * NS)? == HOUR
-    assert blood_tempo.core.elapsed(entry(start - 42 * 60 * NS, -1), start) == 2520
-    assert blood_tempo.core.elapsed(entry(start + NS, -1), start) == 0
+    assert blood_tempo.core.elapsed(entry(start - 42 * 60 * NS, -1), start)? == 2520
+    assert blood_tempo.core.elapsed(entry(start + NS, -1), start)? == 0
 }
 
 test "the week starts on Monday" {
@@ -104,10 +121,10 @@ test "a day without a midnight starts when its first hour does" {
         // Cairo and Havana move the clocks from 00:00 to 01:00.
         for c in [("Africa/Cairo", "2026-04-24", "2026-04-23T22:00:00Z"), ("America/Havana", "2026-03-08", "2026-03-08T05:00:00Z")] {
             let tz = zone(c.0)?
-            let start = blood_tempo.core.day_start(tz, std.time.parse_date(c.1)?)
-            assert start == at(c.2)?
+            let start = at(c.2)?
             let parts = blood_tempo.core.split_days(tz, start - HOUR * NS, start + 30 * HOUR * NS)
             assert parts.len() == 3
+            assert parts[1].start_ns == start
             assert day_text(parts[1].day) == c.1
             assert parts[1].duration_ns() == 23 * HOUR * NS
         }
@@ -123,32 +140,118 @@ test "Samoa skipped 30 December 2011, and so does the split" {
     }
 }
 
-test "property: a split keeps every nanosecond and stays on one date per segment" {
+test "a date that comes back after clocks turn back gets its own time" {
+    provide { std.sys.SystemFs } {
+        // St John's went from 00:01 on 1 November back to 23:01 on 31 October.
+        let tz = zone("America/St_Johns")?
+        let from = at("2009-11-01T02:30:00Z")?
+        let to = at("2009-11-01T03:31:00Z")?
+        let parts = blood_tempo.core.split_days(tz, from, to)
+        assert parts.map { p => day_text(p.day) } == ["2009-11-01", "2009-10-31", "2009-11-01"]
+        assert parts.map { p => p.duration_ns() / NS } == [60, 3540, 60]
+        for e in [entry(from, 3660), entry(from, -1)] {
+            let got = blood_tempo.core.daily(tz, [e.clone()], to)?
+            assert got.days[5].seconds == 3540
+            assert got.days[6].seconds == 120
+            assert got.week_seconds == 3660
+        }
+    }
+}
+
+test "clocks that jump from before midnight to after it start the date at the jump" {
+    provide { std.sys.SystemFs } {
+        // Toronto went from 23:30 on 30 March 1919 to 00:30 on 31 March.
+        let tz = zone("America/Toronto")?
+        let jump = at("1919-03-31T04:30:00Z")?
+        let parts = blood_tempo.core.split_days(tz, jump - HOUR * NS, jump + HOUR * NS)
+        assert parts.map { p => day_text(p.day) } == ["1919-03-30", "1919-03-31"]
+        assert parts[1].start_ns == jump
+    }
+}
+
+test "property: a split keeps every nanosecond and every segment stays on one date" {
     provide { std.sys.SystemFs } {
         let zones: Vec<time.TimeZone> = []
-        for name in ["UTC", "Europe/Oslo", "America/New_York", "Africa/Cairo", "America/Havana", "Australia/Lord_Howe", "Asia/Kathmandu"] {
+        for name in ["UTC", "Europe/Oslo", "America/New_York", "Africa/Cairo", "America/Havana", "Australia/Lord_Howe",
+            "Asia/Kathmandu", "America/St_Johns", "America/Toronto", "Pacific/Apia", "Asia/Gaza"] {
             zones.push(zone(name)?)
         }
-        let base = at("2012-01-01T00:00:00Z")?
+        // Instants around which the date changes in an unusual way, with the zone each is for.
+        let odd: Vec<(u64, i64)> = [
+            (3, at("2026-04-23T22:00:00Z")?), (4, at("2026-03-08T05:00:00Z")?), (7, at("2009-11-01T02:31:00Z")?),
+            (7, at("1988-10-30T02:31:00Z")?), (8, at("1919-03-31T04:30:00Z")?), (9, at("2011-12-30T10:00:00Z")?),
+        ]
+        let base = at("1900-01-01T00:00:00Z")?
         let span = at("2037-01-01T00:00:00Z")? - base
-        verify.property(seed: 2601, trials: 400) { mut t =>
+        verify.property(seed: 2601, trials: 600) { mut t =>
             let z = t.pick(zones.len())
             let start = base + t.int_span(0, span)
-            // Half the runs start close to a day boundary, where mistakes live.
-            if t.bool() { start = blood_tempo.core.day_start(zones[z], blood_tempo.core.date_at(zones[z], start)) + t.int_span(-2, 2) }
+            if t.pick(3) == 0 {
+                let o = odd[t.pick(odd.len())]
+                z = o.0
+                start = o.1 - t.int_span(0, 3 * HOUR * NS)
+            } else if t.bool() {
+                // Close to a date change, where mistakes live.
+                start = blood_tempo.core.split_days(zones[z], start, start + 3 * 24 * HOUR * NS)[1].start_ns + t.int_span(-2, 2)
+            }
             let end = start + t.int_span(0, 10 * 24 * HOUR * NS)
             let parts = blood_tempo.core.split_days(zones[z], start, end)
             let ok = true
             let sum: i64 = 0
             let next = start
+            let before: Option<std.time.Date> = .None
             for p in parts {
                 sum += p.duration_ns()
-                ok = ok && p.duration_ns() > 0 && p.start_ns == next
-                    && blood_tempo.core.date_at(zones[z], p.start_ns) == p.day
+                // Neighbours differ, so no cut is needless.
+                ok = ok && p.duration_ns() > 0 && p.start_ns == next && before != .Some(p.day)
                     && blood_tempo.core.date_at(zones[z], p.end_ns - 1) == p.day
+                // The date holds all the way through: every ten minutes, at random points, and on
+                // both sides of every change of the clocks.
+                let probe = p.start_ns
+                let offset = zones[z].offset_at(std.i64.div_floor(probe, NS)).offset_secs
+                while probe < p.end_ns {
+                    ok = ok && blood_tempo.core.date_at(zones[z], probe) == p.day
+                    let after = std.num.min(probe + 600 * NS, p.end_ns)
+                    let now_offset = zones[z].offset_at(std.i64.div_floor(after, NS)).offset_secs
+                    if now_offset != offset {
+                        let s = std.i64.div_floor(probe, NS)
+                        while s * NS < after {
+                            if s * NS >= p.start_ns { ok = ok && blood_tempo.core.date_at(zones[z], s * NS) == p.day }
+                            s += 1
+                        }
+                        offset = now_offset
+                    }
+                    probe = after
+                }
+                for _ in 0..4 {
+                    ok = ok && blood_tempo.core.date_at(zones[z], p.start_ns + t.int_span(0, p.duration_ns() - 1)) == p.day
+                }
+                before = .Some(p.day)
                 next = p.end_ns
             }
             ok && next == end && sum == end - start
+        }
+    }
+}
+
+test "property: daily totals are the split segments added up by date" {
+    provide { std.sys.SystemFs } {
+        let zones: Vec<time.TimeZone> = [zone("America/St_Johns")?, zone("Africa/Cairo")?, zone("America/Havana")?, zone("Europe/Oslo")?]
+        let bases: Vec<i64> = [at("2009-10-30T00:00:00Z")?, at("2026-04-22T00:00:00Z")?, at("2026-03-06T00:00:00Z")?, at("2026-10-23T00:00:00Z")?]
+        verify.property(seed: 2608, trials: 300) { mut t =>
+            let z = t.pick(zones.len())
+            let start = bases[z] + t.int_span(0, 4 * 24 * HOUR) * NS
+            let secs = t.int_span(0, 3 * 24 * HOUR)
+            let now = start + t.int_span(1, 6 * 24 * HOUR) * NS
+            let got = try { blood_tempo.core.daily(zones[z], [entry(start, secs)], now)? } catch { blood_tempo.core.Invalid { .. } => return false }
+            let parts = blood_tempo.core.split_days(zones[z], start, std.num.min(start + secs * NS, now))
+            let ok = got.days.len() == 7
+            for d in got.days {
+                let want: i64 = 0
+                for p in parts { if p.day == d.day { want += p.duration_ns() / NS } }
+                ok = ok && d.seconds == want
+            }
+            ok
         }
     }
 }
@@ -186,18 +289,68 @@ priv fn clean(app: str, host: str, label: str) -> blood_tempo.redaction.Activity
 test "hosts are normalized as in Go" {
     let cases: Vec<(str, str)> = [
         ("https://docs.acme.no/spec", "docs.acme.no"), ("  HTTP://WWW.Acme.NO:8080/?q=1 ", "acme.no"),
-        ("acme.no.", "acme.no"), ("localhost", ""), ("", ""), ("a b.no", ""), ("acme.no#top", "acme.no"),
+        ("acme.no.", "acme.no"), ("localhost", ""), ("", ""), ("  ", ""), ("[::1]:80", ""), ("acme.no#top", "acme.no"),
         // One "www." only, as in Go.
         ("www.www.acme.no", "www.acme.no"), ("BLÅBÆR.no", "blåbær.no"),
     ]
-    for c in cases { assert blood_tempo.redaction.normalize_host(c.0) == c.1 }
+    for c in cases { assert blood_tempo.redaction.normalize_host(c.0) == .Some(c.1.clone()) }
 }
 
 test "credentials before the host are dropped, not kept or mistaken for it" {
-    assert blood_tempo.redaction.normalize_host("https://me:s3cret@mail.google.com/inbox") == "mail.google.com"
-    assert blood_tempo.redaction.normalize_host("https://ghp.token@example.com") == "example.com"
-    assert blood_tempo.redaction.normalize_host("https://a@b:c@example.com:443") == "example.com"
+    assert blood_tempo.redaction.normalize_host("https://me:s3cret@mail.google.com/inbox") == .Some("mail.google.com")
+    assert blood_tempo.redaction.normalize_host("https://ghp.token@example.com") == .Some("example.com")
+    assert blood_tempo.redaction.normalize_host("https://a@b:c@example.com:443") == .Some("example.com")
     assert clean("Chrome", "https://me:s3cret@mail.google.com", "Offer").redacted
+}
+
+test "a host is read as a browser reads it before the list is applied" {
+    let cases: Vec<(str, str)> = [
+        ("https://%6dail.google.com/path", "mail.google.com"), ("https://mail%2Egoogle%2ecom", "mail.google.com"),
+        ("https://mail.google.com\\path", "mail.google.com"), ("https:\\\\mail.google.com/", "mail.google.com"),
+        ("https://MAIL.google.com:443?q", "mail.google.com"), ("https://x:%40@%4Dail.Google.com:8443\\a@acme.no", "mail.google.com"),
+        ("ftp://mail.google.com", "mail.google.com"), ("https://%77ww.acme.no", "acme.no"), ("https://bl%C3%A5.no", "blå.no"),
+    ]
+    for c in cases {
+        assert blood_tempo.redaction.normalize_host(c.0) == .Some(c.1.clone())
+        let got = clean("Chrome", c.0, "Private title")
+        if c.1 == "mail.google.com" { assert got == .{ app: "Chrome", label: "Redacted browser activity", redacted: true } }
+        else { assert got == .{ app: "Chrome", host: c.1.clone(), label: "Private title" } }
+    }
+}
+
+test "a host that can't be read safely is hidden together with its title" {
+    for bad in [
+        "https://acme%", "https://acme%2.no", "https://acme%zz.no", "https://%ff.no", "https://%256dail.google.com",
+        "https://mail.google.com%2Fx", "https://a%40acme.no", "https://ac%00me.no", "https://ac%0Ame.no", "ac\tme.no", "a b.no",
+        "ac\u{1}me.no", "https:mail.google.com", "https:/mail.google.com", "https:///mail.google.com", "//mail.google.com",
+        "https://https://mail.google.com", "view-source:https://mail.google.com", "acme.no:port", "https://", "https://me@",
+        "[::1", "[::1]x", "[]", "[mail.google.com]", "\u{FF4D}ail.google.com", "mail\u{3002}google\u{3002}com",
+        "ma\u{AD}il.google.com", "mail\u{200B}.google.com",
+    ] {
+        assert blood_tempo.redaction.normalize_host(bad).is_none()
+        assert clean("Chrome", bad, "Private title") == .{ app: "Chrome", label: "Redacted browser activity", redacted: true }
+    }
+}
+
+test "an activity that arrives redacted keeps neither its host nor its label" {
+    for host in ["", "acme.no", "mail.google.com", "https://acme.no/private"] {
+        for label in ["", "Offer to Acme", "private app", "Private app ", "Redacted browser activity: Offer"] {
+            let got = blood_tempo.redaction.sanitize(.{ app: "Chrome", host: host.clone(), label: label.clone(), redacted: true })
+            assert got == .{ app: "Chrome", label: "Redacted browser activity", redacted: true }
+        }
+        for label in ["Private app", "Redacted browser activity"] {
+            let got = blood_tempo.redaction.sanitize(.{ app: "Chrome", host: host.clone(), label: label.clone(), redacted: true })
+            assert got == .{ app: "Chrome", label: label.clone(), redacted: true }
+        }
+    }
+    provide { std.sys.Clock.Fixed } {
+        let row = r#""browserHost":"acme.no","label":"Offer to Acme","hostRedacted":true"#
+        let shown = blood_tempo.redact("{$row}")?
+        assert !shown.contains("acme") && !shown.contains("Offer")
+        let report = blood_tempo.attribute("{\"now\":\"2026-12-12T13:00:00Z\",\"activities\":[{\"start\":\"2026-12-12T09:00:00Z\",\"end\":\"2026-12-12T10:00:00Z\",$row}],\"feed\":{\"schema\":\"workweek-attribution-feed/1\",\"intervals\":[{\"startMs\":1797073200000,\"endMs\":1797076800000,$row}]}}")?
+        assert report.contains("redacted_private_context") && report.contains("\"unattributedSeconds\":7200")
+        assert !report.contains("acme") && !report.contains("Offer")
+    }
 }
 
 test "sensitive hosts and denied apps match by suffix, word and prefix" {
@@ -227,9 +380,16 @@ test "property: redaction hides host, label, path and token, and is stable" {
     verify.property(seed: 2603, trials: 400) { mut t =>
         let mark = "zq${t.uint_span(100_000, 999_999)}"
         let host = hosts[t.pick(hosts.len())].clone()
+        // Half the runs spell one letter as an escape, which a browser undoes.
+        if t.bool() {
+            let k = t.pick(host.len())
+            let hex = "0123456789abcdef"
+            let b = host.byte(k).to_u64()
+            host = "${host[0..k]}%${hex[b / 16..b / 16 + 1]}${hex[b % 16..b % 16 + 1]}${host[k + 1..host.len()]}"
+        }
         let user = ["", "$mark@", "$mark:$mark@", "a.$mark@"][t.pick(4)].clone()
         let scheme = ["", "https://", "HTTP://", " https://www."][t.pick(4)].clone()
-        let tail = ["", "/$mark", "?t=$mark", ":443/#$mark"][t.pick(4)].clone()
+        let tail = ["", "/$mark", "?t=$mark", ":443/#$mark", "\\$mark"][t.pick(5)].clone()
         let denied = t.bool()
         let raw = blood_tempo.redaction.Activity {
             app: if denied { "${apps[t.pick(apps.len())]}$mark" } else { "Chrome" },
@@ -250,10 +410,11 @@ test "property: redaction hides host, label, path and token, and is stable" {
 
 test "property: what passes the filter is never a sensitive host" {
     verify.property(seed: 2604, trials: 400) { mut t =>
-        let parts: Vec<str> = ["www.", "acme", ".", "no", "login", "mail.google.com", "@", ":", "/", " ", "Æ", "http://", "slack.com"]
+        let parts: Vec<str> = ["www.", "acme", ".", "no", "login", "mail.google.com", "@", ":", "/", "\\", "%6d", "%", " ", "Æ", "http://", "slack.com"]
         let host = ""
         for _ in 0..t.pick(8) { host.push(parts[t.pick(parts.len())]) }
         let got = clean("Chrome", host, "title")
+        if got.redacted && (!got.host.is_empty() || got.label != "Redacted browser activity") { return false }
         // Filtering the answer again gives the same verdict.
         !blood_tempo.redaction.is_sensitive_host(got.host) && !got.host.contains("@")
             && blood_tempo.redaction.sanitize(got).redacted == got.redacted
@@ -420,6 +581,32 @@ test "nothing in gives a report of nothing" {
     assert r.hourly_cost_nok == 1450.0
 }
 
+priv fn report_error(input: blood_tempo.attribution.Input) -> str {
+    try { let _ = blood_tempo.attribution.compute(input)?; "" } catch { blood_tempo.core.Invalid { message } => message }
+}
+
+test "amounts that would leave the range of a number are refused" {
+    let base = at("2026-12-12T09:00:00Z")?
+    let feed = blood_tempo.attribution.Feed { intervals: [interval(base, 0, 60, "Research", "observed", "acme.no", "x")] }
+    let input = blood_tempo.attribution.Input { now_ns: base + 2 * HOUR * NS, feed: .Some(feed), context: .Some(.{ clients: acme_and_beta() }) }
+    for bad in [1e308f64, 1_000_000.5, -1.0, 1.0 / 0.0, 0.0 / 0.0] {
+        assert report_error(.{ hourly_cost_override: bad, ..input.clone() }).contains("hourlyCostNok")
+        let ctx = blood_tempo.attribution.Context { hourly_cost_nok: bad, clients: acme_and_beta() }
+        assert report_error(.{ context: .Some(ctx), ..input.clone() }).contains("hourlyCostNok")
+    }
+    for bad in [1e308f64, -1e308, 1.0 / 0.0, 0.0 / 0.0] {
+        let ctx = blood_tempo.attribution.Context { clients: [client("acme-as", "acme.no", bad, "acme")] }
+        assert report_error(.{ context: .Some(ctx), ..input.clone() }).contains("amountNok")
+    }
+    // At the limits every amount is still a number.
+    for amount in [0.01f64, blood_tempo.attribution.MAX_AMOUNT_NOK, -blood_tempo.attribution.MAX_AMOUNT_NOK] {
+        let ctx = blood_tempo.attribution.Context { hourly_cost_nok: 1_000_000.0, clients: [client("acme-as", "acme.no", amount, "acme")] }
+        let r = blood_tempo.attribution.compute(.{ context: .Some(ctx), ..input.clone() })?
+        assert r.clients[0].estimated_cost_nok == .Some(1_000_000.0)
+        assert !std.json.encode(r).contains("null")
+    }
+}
+
 test "largest remainder gives leftover seconds to the largest fractions" {
     let got = blood_tempo.attribution.apportion([("b", 1400), ("a", 1400), ("c", 1700), ("none", 0), ("minus", -5)])
     // 4500 ms rounds to 5 seconds and the floors make 3. "c" gets one, and "a" beats "b" by name.
@@ -476,7 +663,7 @@ priv fn covered_ms(input: blood_tempo.attribution.Input) -> i64 {
     for s in input.samples { spans.push((s.start_ms, s.end_ms)) }
     for e in input.entries {
         let from = blood_tempo.core.to_millis(e.start_ns)
-        spans.push((from, from + blood_tempo.core.elapsed(e, input.now_ns) * 1000))
+        spans.push((from, from + (blood_tempo.core.elapsed(e, input.now_ns) ?? 0) * 1000))
     }
     if input.context is .Some(c) {
         for m in c.meetings { spans.push((blood_tempo.core.to_millis(m.start_ns), blood_tempo.core.to_millis(m.end_ns))) }
@@ -586,14 +773,66 @@ test "input with the wrong schema or shape is refused" {
                 blood_tempo.core.Invalid { message } => message,
                 std.json.Bad { .. } => "bad",
             }
-            assert message.starts_with("unexpected ") || message == "time entry has no start"
+            assert message.contains(" must be \"") || message == "time entry has no start"
         }
-        assert (try { let _ = blood_tempo.attribute(r#"{"now":5}"#)?; false } catch {
-            std.json.Bad { .. } => true,
-            blood_tempo.core.Invalid { .. } => false,
-        })
         // Go writes an empty list as null.
         assert blood_tempo.attribute(r#"{"feed":null,"toggl":{"entries":null,"projects":null},"activities":null}"#)?.contains("\"totalSeconds\":0")
+    }
+}
+
+/// What a command says about input it refuses, or "" when it accepts it.
+priv fn complaint(command: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = if command == "redact" { blood_tempo.redact(text)? }
+            else if command == "attribute" { blood_tempo.attribute(text)? }
+            else { blood_tempo.split_day(text)? }
+        ""
+    } catch {
+        blood_tempo.core.Invalid { message } => message,
+        std.json.Bad { expected, .. } => "bad JSON, expected $expected",
+    }
+}
+
+test "input is one JSON document and nothing else" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for command in ["split-day", "redact", "attribute"] {
+            for good in ["{}", " \r\n\t{} \n"] { assert complaint(command, good) == "" }
+            for bad in ["", "  ", "{} invalid", "{} {}", "{}{}", "{},", "{}]", "{} \u{A0}", "{}\u{0}", "\u{FEFF}{}", "{} // x", r#"{"other":nope}"#, r#"{"a":1"#] {
+                assert complaint(command, bad) != ""
+            }
+        }
+        assert complaint("redact", "[] []") != ""
+    }
+}
+
+test "a complaint names the field and never repeats the input" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let secret = "https://me:s3cret@example.com/zq"
+        let cases: Vec<(str, str, str)> = [
+            ("attribute", "{\"feed\":{\"schema\":\"$secret\"}}", "workweek-attribution-feed/1"),
+            ("attribute", "{\"context\":{\"schema\":\"$secret\"}}", "startside-attribution-context/1"),
+            ("attribute", "{\"now\":\"$secret\"}", "\"now\""),
+            ("attribute", "{\"now\":5}", "\"now\" must be a string"),
+            ("attribute", "{\"hourlyCostNok\":\"$secret\"}", "\"hourlyCostNok\" must be a number"),
+            ("attribute", "{\"hourlyCostNok\":1e999}", "\"hourlyCostNok\" must be a number"),
+            ("attribute", "{\"toggl\":{\"entries\":[{\"start\":\"2026-10-02T08:00:00Z\",\"id\":\"$secret\"}]}}", "\"id\" must be"),
+            ("redact", "{\"hostRedacted\":\"$secret\"}", "\"hostRedacted\" must be true or false"),
+            ("redact", "[\"$secret\"]", "must be"),
+            ("attribute", "{\"feed\":\"$secret\"}", "must be"),
+            ("attribute", "{\"$secret\":nope}", "expected"),
+            ("attribute", "{\"context\":{\"schema\":\"startside-attribution-context/1\",\"clients\":[{\"domains\":{\"$secret\":1}}]}}", "\"domains\" must be a list of strings"),
+            ("split-day", "{\"timezone\":\"$secret\"}", "\"timezone\""),
+            ("split-day", "{\"timezone\":\"Europe/s3cret\"}", "\"timezone\""),
+            ("split-day", "{\"entries\":[{\"start\":\"$secret\"}]}", "\"start\""),
+            ("redact", "{\"start\":\"$secret\",\"end\":\"2026-10-02T08:00:00Z\"}", "\"start\""),
+            ("redact", "{\"end\":\"$secret\"}", "\"end\""),
+            ("redact", "{} $secret", "one JSON document"),
+        ]
+        for c in cases {
+            let said = complaint(c.0, c.1)
+            assert said.contains(c.2)
+            assert !said.contains("s3cret") && !said.contains("example")
+        }
     }
 }
 

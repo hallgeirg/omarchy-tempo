@@ -126,25 +126,111 @@ priv fn without_prefix(s: str, prefix: str) -> str {
     if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
 }
 
-/// The host in a URL or bare host name, or `""` when there is none.
+priv fn is_port(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    true
+}
+
+/// Schemes that browsers accept with any number of slashes.
+priv const WEB_SCHEMES: [str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
+
+/// `s` after its `scheme://`, or all of `s` when it names no scheme. Browsers read `\` as `/`
+/// and accept web addresses with too few or too many slashes. Those give `.None`.
+priv fn without_scheme(s: str) -> Option<str> {
+    let end = cut_at_any(s, ":/\\?#@[%").len()
+    if end == 0 || end == s.len() || s.byte(end) != 58 { return .Some(s.clone()) }
+    let rest = s[end + 1..s.len()].clone()
+    let slashes: u64 = 0
+    while slashes < rest.len() && (rest.byte(slashes) == 47 || rest.byte(slashes) == 92) { slashes += 1 }
+    if slashes == 2 { return .Some(rest[2..rest.len()].clone()) }
+    let web = false
+    for scheme in WEB_SCHEMES { if s[0..end] == scheme { web = true } }
+    // Without slashes this can still be a host and a port, as in "acme.no:443".
+    if web || slashes > 2 { .None } else { .Some(s.clone()) }
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) } else if b >= 97 && b <= 102 { .Some(b - 87) } else { .None }
+}
+
+/// Decodes `%HH` once, in lower-case text. `.None` for a broken escape or bytes that aren't UTF-8.
+priv fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 37 {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        if i + 2 >= s.len() { return .None }
+        let .Some(high) = hex_value(s.byte(i + 1)) else { return .None }
+        let .Some(low) = hex_value(s.byte(i + 2)) else { return .None }
+        out.push_byte(high * 16 + low)
+        i += 3
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// White space, and code points that browsers drop from a host or turn into ASCII, such as full-width letters,
+/// the soft hyphen and the ideographic full stop. `std` can't fold them, so a host with one
+/// can't be compared with the list.
+priv const FOLDED: [(u32, u32); 24] = [
+    (0x80, 0xBF), (0x132, 0x133), (0x13F, 0x140), (0x149, 0x149), (0x17F, 0x17F), (0x1C4, 0x1CC),
+    (0x1F1, 0x1F3), (0x2B0, 0x2FF), (0x34F, 0x34F), (0x115F, 0x1160), (0x1680, 0x1680), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x1D2C, 0x1DBF), (0x1E9A, 0x1E9B), (0x2000, 0x2BFF), (0x2C7C, 0x2C7D), (0x3000, 0x3002),
+    (0x3164, 0x3164), (0x3200, 0x33FF), (0xA700, 0xA7FF), (0xD800, 0xFFFF), (0x10000, 0x1FFFF),
+    (0xE0000, 0x10FFFF),
+]
+
+/// Letters, digits, `.`, `-` and `_`, in any script that needs no folding.
+priv fn is_host_char(c: u32) -> bool {
+    if c < 128 { return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 }
+    for range in FOLDED { if c >= range.0 && c <= range.1 { return false } }
+    true
+}
+
+/// The host in a URL or bare host name, as a browser would resolve it.
 ///
-/// One deliberate difference from Go: `user:token@` before the host is dropped first. Go cuts at
-/// the first `:`, so it misses the sensitive host in `https://me:token@mail.google.com` and keeps
-/// the name in `https://me.token@example.com`.
-pub fn normalize_host(raw: str) -> str {
-    let s = lower(trim(raw))
-    s = without_prefix(s, "https://")
-    s = without_prefix(s, "http://")
-    s = cut_at_any(s, "/?#")
+/// `.Some("")` means that there is nothing to keep: no input, or a name without a dot such as
+/// `localhost`. `.None` means that the text can't be read safely, and then nobody knows which
+/// site it was. `sanitize` treats that as sensitive.
+///
+/// Go cuts at the first `:` and compares the rest as it stands. It therefore misses
+/// `https://me:token@mail.google.com`, `https://%6dail.google.com` and `https://mail.google.com\x`.
+pub fn normalize_host(raw: str) -> Option<str> {
+    let given = lower(trim(raw))
+    if given.is_empty() { return .Some("") }
+    let .Some(s) = without_scheme(given) else { return .None }
+    s = cut_at_any(s, "/\\?#")
     if s.contains("@") {
         let at = std.text.rfind(s, "@") catch { NotFound { .. } => 0 }
         s = s[at + 1..s.len()].clone()
     }
-    s = cut_at_any(s, ":")
-    s = without_prefix(s, "www.")
-    s = std.text.trim_bytes(s, { b => b == 46 })
-    if !s.contains(".") || s.contains(" ") || s.contains("\t") || s.contains("\n") { return "" }
-    s
+    if s.starts_with("[") {
+        let close = s.find("]") catch { NotFound { .. } => return .None }
+        let port = s[close + 1..s.len()].clone()
+        let address = s[1..close].clone()
+        if address.is_empty() { return .None }
+        if !port.is_empty() && !(port.starts_with(":") && is_port(port[1..port.len()])) { return .None }
+        for i in 0..address.len() {
+            let b = address.byte(i)
+            if hex_value(b).is_none() && b != 58 && b != 46 { return .None }
+        }
+        // An IPv6 address names no site, so there is nothing to keep.
+        return .Some("")
+    }
+    let name = cut_at_any(s, ":")
+    // An empty port is refused too: "https://https://acme.no" leaves "https:" here.
+    if name.len() < s.len() && !is_port(s[name.len() + 1..s.len()]) { return .None }
+    let .Some(decoded) = percent_decode(name) else { return .None }
+    let host = lower(decoded)
+    if host.is_empty() { return .None }
+    for c in host.chars() { if !is_host_char(c) { return .None } }
+    host = std.text.trim_bytes(without_prefix(host, "www."), { b => b == 46 })
+    if host.contains(".") { .Some(host) } else { .Some("") }
 }
 
 /// Whether `host` is `domain` or a subdomain of it.
@@ -169,21 +255,17 @@ pub fn is_denied_app(app: str) -> bool {
 }
 
 /// Applies the privacy rules to one observation. A denied app loses its name, host and label. A
-/// sensitive host loses the host and the label, which often holds the page title.
+/// sensitive or unreadable host loses the host and the label, which often holds the page title.
 ///
-/// `redacted: true` on the way in is kept, and its label is trusted: the source has already
-/// filtered it.
+/// `redacted: true` on the way in says that the source hid something, not that it hid enough. The
+/// host always goes, and the label stays only when it is one of the two placeholders.
 pub fn sanitize(raw: Activity) -> Activity {
     if is_denied_app(raw.app) {
         return Activity { label: PRIVATE_APP_LABEL.clone(), redacted: true }
     }
-    let host = normalize_host(raw.host)
-    if is_sensitive_host(host) {
-        return Activity {
-            app: raw.app.clone(),
-            label: REDACTED_BROWSER_LABEL.clone(),
-            redacted: true,
-        }
+    if !raw.redacted && normalize_host(raw.host) is .Some(host) && !is_sensitive_host(host) {
+        return Activity { app: raw.app.clone(), host, label: raw.label.clone() }
     }
-    Activity { app: raw.app.clone(), host, label: raw.label.clone(), redacted: raw.redacted }
+    let label = if raw.redacted && raw.label == PRIVATE_APP_LABEL { PRIVATE_APP_LABEL } else { REDACTED_BROWSER_LABEL }
+    Activity { app: raw.app.clone(), label: label.clone(), redacted: true }
 }

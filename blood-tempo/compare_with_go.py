@@ -12,12 +12,15 @@ import datetime
 import json
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+import urllib.parse
 from pathlib import Path
 
 GO_VERSION = "1.26.10"
@@ -26,6 +29,8 @@ HOUR = 3600
 UTC = datetime.timezone(datetime.timedelta(0))
 FEED_SCHEMA = "workweek-attribution-feed/1"
 CONTEXT_SCHEMA = "startside-attribution-context/1"
+PRIVATE_APP = "Private app"
+REDACTED_BROWSER = "Redacted browser activity"
 
 # Zones whose clocks never change at midnight. Go handles all of these correctly.
 ZONES = (
@@ -538,6 +543,29 @@ def redact_fixtures():
         "slac\u212a.com",
         "[::1]:80",
         "ftp://mail.google.com",
+        "https://%6dail.google.com/path",
+        "https://mail.google.com\\path",
+        "https://acme.no\\path",
+        "https://%61cme.no/x",
+        "https:\\\\mail.google.com",
+        "https:/mail.google.com",
+        "https:mail.google.com",
+        "//mail.google.com",
+        "view-source:https://mail.google.com",
+        "https://acme%2",
+        "https://acme%zz.no",
+        "https://%ff.no",
+        "https://%256dail.google.com",
+        "https://acme.no%2Fpath",
+        "https://ac%0Ame.no",
+        "ac\u0001me.no",
+        "\uff4dail.google.com",
+        "mail\u3002google\u3002com",
+        "acme.no:",
+        "acme.no:port",
+        "https://me:token@acme.no:8443/x",
+        "[::1",
+        "[2001:db8::1]:443",
     ]
     apps = [
         "com.google.Chrome",
@@ -550,7 +578,9 @@ def redact_fixtures():
     ]
     rows = [activity(base, 0, 30, "com.google.Chrome", h, "Title", "Research") for h in hosts]
     rows += [activity(base, 0, 30, a, "docs.acme.no", "Title", " ") for a in apps]
-    rows += [activity(base, 0, 30, "Chrome", "", "Kept", "", hostRedacted=True)]
+    for host in ("", "acme.no", "mail.google.com"):
+        for label in ("Private title", "", PRIVATE_APP, REDACTED_BROWSER, PRIVATE_APP + " "):
+            rows.append(activity(base, 0, 30, "Chrome", host, label, "", hostRedacted=True))
     yield Case("privacy rules: hosts and apps", "redact", rows)
     letters = (
         list(range(0xA1, 0x180))
@@ -560,6 +590,8 @@ def redact_fixtures():
         + list(range(0x1E00, 0x1F00))
         + [0x212A, 0x212B]
     )
+    # The others are read as something else by a browser, and Blood hides those hosts.
+    letters = [c for c in letters if c in (0x212A, 0x212B) or not folds_in_browser(chr(c))]
     host = "x" + "".join(chr(c) for c in letters) + ".no"
     yield Case(
         f"lower case: {len(letters)} Latin, Greek and Cyrillic letters",
@@ -677,6 +709,10 @@ def random_redact(rng, count):
         "?",
         "#",
         "\t",
+        "\\",
+        "@",
+        "%6d",
+        "%",
     )
     rows = []
     for _ in range(count):
@@ -691,6 +727,68 @@ def random_redact(rng, count):
 
 # ---------------------------------------------------------------------------
 # Differences the port makes on purpose
+
+
+def folds_in_browser(char):
+    """Whether a browser would drop this character from a host, or read it as other characters."""
+    return ord(char) > 127 and (
+        unicodedata.normalize("NFKC", char.lower()) != unicodedata.normalize("NFC", char.lower())
+        or unicodedata.category(char)[0] not in "LMN"
+    )
+
+
+def safe_host(raw):
+    """The host Blood should see in `raw`, "" when there is none, or None when it must hide the row.
+
+    Written apart from redaction.blood, so that a mistake there shows up as a difference.
+    """
+    text = raw.strip()
+    if not text:
+        return ""
+    match = re.match(r"([^:/\\?#@\[%]+):([/\\]*)", text)
+    if match:
+        web = match.group(1).lower() in ("http", "https", "ws", "wss", "ftp", "file")
+        if len(match.group(2)) == 2:
+            text = text[match.end() :]
+        elif web or match.group(2)[2:]:
+            return None
+    authority = re.split(r"[/\\?#]", text)[0].rpartition("@")[2]
+    if re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:[0-9]+)?", authority):
+        return ""
+    match = re.fullmatch(r"([^:]+)(:[0-9]+)?", authority)
+    if not match or re.search(r"%(?![0-9A-Fa-f]{2})", match.group(1)):
+        return None
+    try:
+        host = urllib.parse.unquote(match.group(1), errors="strict").replace("\u212a", "k")
+    except UnicodeDecodeError:
+        return None
+    if any(folds_in_browser(c) if ord(c) > 127 else not re.match(r"[\w.-]", c) for c in host):
+        return None
+    return host
+
+
+def for_go(case):
+    """The same case with Blood's stricter privacy rules already applied to every activity.
+
+    Go gets this version and Blood gets the raw one, so both must still give the same answer.
+    `known_differences` shows what Go does with the raw rows.
+    """
+    data = copy.deepcopy(case.data)
+    if case.kind == "redact":
+        rows = data
+    elif case.kind == "attribute":
+        rows = (data.get("feed") or {}).get("intervals", []) + data.get("activities", [])
+    else:
+        rows = []
+    for row in rows:
+        host = safe_host(row.get("browserHost", ""))
+        if row.get("hostRedacted") or host is None:
+            if not row.get("hostRedacted") or row["label"] != PRIVATE_APP:
+                row["label"] = REDACTED_BROWSER
+            row["hostRedacted"] = True
+            host = ""
+        row["browserHost"] = host
+    return Case(case.name, case.kind, data, go_kind=case.go_kind)
 
 
 def known_differences():
@@ -713,6 +811,43 @@ def known_differences():
         "ghp.token@example.com",
         "example.com",
     )
+    for what, host in (
+        ("an escaped letter in a sensitive host", "https://%6dail.google.com/path"),
+        ("a backslash after a sensitive host", "https://mail.google.com\\path"),
+    ):
+        row = [activity(base, 0, 30, "Chrome", host, "Offer to Acme", "Research")]
+        yield (
+            what + ": Go keeps the page title",
+            Case("spelling", "redact", row),
+            lambda out: (out[0].get("browserHost", ""), out[0]["label"]),
+            (host.split("/")[2], "Offer to Acme"),
+            ("", REDACTED_BROWSER),
+        )
+    row = activity(base, 0, 30, "Chrome", "acme.no", "Offer to Acme", "Research", hostRedacted=True)
+    yield (
+        "a row marked hostRedacted that still has a host and a title: Go keeps both",
+        Case("marked", "redact", [row]),
+        lambda out: (out[0].get("browserHost", ""), out[0]["label"]),
+        ("acme.no", "Offer to Acme"),
+        ("", REDACTED_BROWSER),
+    )
+    yield (
+        "the same row in a report: Go shows the title as redacted_private_context",
+        Case("marked", "attribute", {"now": rfc3339(base, HOUR * 1000), "activities": [row]}),
+        lambda out: (out["unattributed"][0]["label"], out["unattributed"][0]["reason"]),
+        ("Offer to Acme", "redacted_private_context"),
+        (REDACTED_BROWSER, "redacted_private_context"),
+    )
+    entries = [{"id": 1, "start": "2009-11-01T02:30:00Z", "duration": 3660}]
+    yield (
+        "61 minutes in America/St_Johns while 31 October comes back: Go puts them all on 1 November",
+        Case(
+            "rollback", "split-day", {"timezone": "America/St_Johns", "now": "2009-11-01T12:00:00Z", "entries": entries}
+        ),
+        lambda out: [d["seconds"] for d in out["days"][-2:]],
+        [0, 3660],
+        [3540, 120],
+    )
     for zone, start, now, what, want_go in (
         ("Africa/Cairo", "2026-04-23T10:00:00Z", "2026-04-26T10:00:00Z", "counts one hour twice", 49),
         ("America/Havana", "2026-03-07T15:00:00Z", "2026-03-10T15:00:00Z", "drops one hour", 47),
@@ -731,16 +866,52 @@ def known_differences():
 # Running both sides
 
 
+def child_env(work):
+    """The environment for every Go process, which may write only inside `work`.
+
+    The module cache is read where it is. GOPROXY=off keeps Go from adding to it.
+    """
+    env = dict(os.environ)
+    gopath = env.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
+    env.update(
+        GOMODCACHE=env.get("GOMODCACHE") or str(Path(gopath) / "pkg/mod"),
+        GOENV="off",
+        GOFLAGS="-mod=readonly",
+        GOPROXY="off",
+        GOTOOLCHAIN="local",
+    )
+    for name, folder in (
+        ("TMPDIR", "tmp"),
+        ("GOTMPDIR", "go-tmp"),
+        ("GOCACHE", "go-cache"),
+        ("GOPATH", "go-path"),
+        ("HOME", "home"),
+        ("XDG_CACHE_HOME", "home/.cache"),
+        ("XDG_CONFIG_HOME", "home/.config"),
+    ):
+        path = work / folder
+        path.mkdir(parents=True, exist_ok=True)
+        env[name] = str(path)
+    return env
+
+
 def find_go(explicit):
+    if explicit:
+        # Not resolve(): a version manager's shim works only under its own name.
+        found = shutil.which(os.path.expanduser(explicit))
+        if not found:
+            raise SystemExit(f"{explicit} not found")
+        return os.path.abspath(found)
     pinned = Path.home() / ".local/share/mise/installs/go" / GO_VERSION / "bin/go"
-    for candidate in (explicit, str(pinned) if pinned.is_file() else None, shutil.which("go")):
+    for candidate in (str(pinned) if pinned.is_file() else None, shutil.which("go")):
         if candidate:
             return candidate
     raise SystemExit("Go not found; pass --go")
 
 
 def find_blood(explicit):
-    path = Path(explicit).expanduser() if explicit else Path.home() / ".local/bin/tempo-blood"
+    # An absolute path, since subprocess looks a bare name up in PATH.
+    path = (Path(explicit).expanduser() if explicit else Path.home() / ".local/bin/tempo-blood").resolve()
     if not path.is_file():
         raise SystemExit(f"{path} not found; build it first (see README.md) or pass --binary")
     return str(path)
@@ -755,18 +926,19 @@ def build_harness(go, work):
             shutil.copyfile(str(path), str(package / path.name))
     (package / "parity_test.go").write_text(HARNESS, encoding="utf-8")
     binary = work / "go-harness"
-    env = dict(os.environ, GOTOOLCHAIN="local", GOFLAGS="-mod=readonly")
     command = [go, "test", "-c", "-buildvcs=false", "-trimpath", "-o", str(binary), "."]
-    result = subprocess.run(command, cwd=str(package), env=env, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=str(package), env=child_env(work), capture_output=True, text=True, check=False)
     if result.returncode:
-        raise SystemExit("cannot build the Go harness:\n" + result.stdout + result.stderr)
+        raise SystemExit(
+            "cannot build the Go harness (are the modules in src/go.sum downloaded?):\n" + result.stdout + result.stderr
+        )
     return binary
 
 
 def run_go(harness, work, cases, once=False):
     source, target = work / "cases.json", work / "answers.json"
     source.write_text(json.dumps([{"kind": c.go_kind, "input": c.data} for c in cases]), encoding="utf-8")
-    env = dict(os.environ, PARITY_IN=str(source), PARITY_OUT=str(target), HOME=str(work))
+    env = dict(child_env(work), PARITY_IN=str(source), PARITY_OUT=str(target))
     if once:
         env["PARITY_ONCE"] = "1"
     result = subprocess.run(
@@ -839,14 +1011,14 @@ def main(argv=None):
         ("Random days", [random_split(rng, i) for i in range(args.random)]),
         ("Random attribution", [random_attribution(rng, i) for i in range(args.random)]),
     ]
-    tmp_root = Path(os.environ.get("TMPDIR") or Path.home() / ".cache/tmp")
+    tmp_root = Path(os.environ.get("TMPDIR") or Path.home() / ".cache/tmp").resolve()
     tmp_root.mkdir(parents=True, exist_ok=True)
     failed = 0
     with tempfile.TemporaryDirectory(prefix="tempo-blood-compare-", dir=str(tmp_root)) as tmp:
         work = Path(tmp)
         harness = build_harness(go, work)
         for title, cases in groups:
-            failures, several = compare(cases, run_go(harness, work, cases), binary)
+            failures, several = compare(cases, run_go(harness, work, [for_go(c) for c in cases]), binary)
             failed += len(failures)
             note = f" ({several} where Go itself gives several answers)" if several else ""
             print(f"{title:<28} {len(cases) - len(failures)} of {len(cases)} equal{note}")

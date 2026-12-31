@@ -12,6 +12,11 @@ pub const DEFAULT_HOURLY_COST_NOK: f64 = 1450.0
 pub const ADJACENT_WINDOW_MS: i64 = 900_000
 pub const MAX_REASONS: u64 = 6
 
+/// The highest hourly cost and deal amount that are accepted, in NOK. Within them, no cost, margin
+/// or total can leave the range of `f64`.
+pub const MAX_HOURLY_COST_NOK: f64 = 1_000_000.0
+pub const MAX_AMOUNT_NOK: f64 = 1_000_000_000_000.0
+
 /// Epoch milliseconds outside this range are refused, so sums over the timeline can't overflow.
 pub const MAX_INSTANT_MS: i64 = 9_100_000_000_000
 
@@ -164,109 +169,105 @@ pub struct Report {
 // ---------------------------------------------------------------------------
 // Reading the JSON contracts
 
-priv fn check_ms(ms: i64) -> i64 fails { blood_tempo.core.Invalid } {
+priv fn instant_ms(c: std.json.Cursor, field: str) -> i64 fails { blood_tempo.core.Invalid } {
+    let ms = blood_tempo.core.i64_field(c, field)?
     if ms > MAX_INSTANT_MS || ms < -MAX_INSTANT_MS {
-        fail blood_tempo.core.Invalid { message: "instant is outside the supported range" }
+        fail blood_tempo.core.Invalid { message: "\"$field\" is outside the supported range, about 1681 to 2258" }
     }
     ms
 }
 
-priv fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
-    let .Some(list) = c.opt_field(key)? else { return [] }
-    list.decode<Vec<str>>()?
-}
-
-priv fn check_schema(c: std.json.Cursor, what: str, want: str) fails { std.json.Bad, blood_tempo.core.Invalid } {
-    let got = c.str_or("schema", "")?
-    if got != want {
-        fail blood_tempo.core.Invalid { message: "unexpected $what schema \"$got\"" }
+/// The message holds what was wanted, never what was found: that can be anything, even a secret.
+priv fn check_schema(c: std.json.Cursor, what: str, want: str) fails { blood_tempo.core.Invalid } {
+    if blood_tempo.core.str_field(c, "schema")? != want {
+        fail blood_tempo.core.Invalid { message: "\"schema\" in \"$what\" must be \"$want\"" }
     }
 }
 
 pub fn Feed.from_cursor(c: std.json.Cursor) -> Feed fails { std.json.Bad, blood_tempo.core.Invalid } {
-    check_schema(c, "workweek feed", FEED_SCHEMA)?
+    check_schema(c, "feed", FEED_SCHEMA)?
     let intervals: Vec<Interval> = []
     if c.opt_field("intervals")? is .Some(list) {
         let it = list
         while it.next_elem()? is .Some(iv) {
             intervals.push(Interval {
-                start_ms: check_ms(iv.i64_or("startMs", 0)?)?,
-                end_ms: check_ms(iv.i64_or("endMs", 0)?)?,
-                category: iv.str_or("category", "")?,
-                source: iv.str_or("source", "")?,
+                start_ms: instant_ms(iv, "startMs")?,
+                end_ms: instant_ms(iv, "endMs")?,
+                category: blood_tempo.core.str_field(iv, "category")?,
+                source: blood_tempo.core.str_field(iv, "source")?,
                 activity: activity_from(iv)?,
             })
         }
     }
     Feed {
-        revision: c.u64_or("revision", 0)?,
-        approved: c.bool_or("participantApproved", false)?,
+        revision: blood_tempo.core.u64_field(c, "revision")?,
+        approved: blood_tempo.core.bool_field(c, "participantApproved")?,
         intervals,
     }
 }
 
 /// Reads the `app`, `browserHost`, `label` and `hostRedacted` fields shared by both sources.
-pub fn activity_from(c: std.json.Cursor) -> blood_tempo.redaction.Activity fails { std.json.Bad } {
+pub fn activity_from(c: std.json.Cursor) -> blood_tempo.redaction.Activity fails { blood_tempo.core.Invalid } {
     blood_tempo.redaction.Activity {
-        app: c.str_or("app", "")?,
-        host: c.str_or("browserHost", "")?,
-        label: c.str_or("label", "")?,
-        redacted: c.bool_or("hostRedacted", false)?,
+        app: blood_tempo.core.str_field(c, "app")?,
+        host: blood_tempo.core.str_field(c, "browserHost")?,
+        label: blood_tempo.core.str_field(c, "label")?,
+        redacted: blood_tempo.core.bool_field(c, "hostRedacted")?,
     }
 }
 
 /// `start` and `end`, or `.None` when one can't be read or the span is empty. Like Go, both
 /// readers below skip such a row instead of refusing the whole input.
-priv fn span_from(c: std.json.Cursor) -> Option<(i64, i64)> fails { std.json.Bad } {
-    let start = c.str_or("start", "")?
-    let end = c.str_or("end", "")?
-    let start_ns = blood_tempo.core.parse_instant(start) catch { blood_tempo.core.Invalid { .. } => return .None }
-    let end_ns = blood_tempo.core.parse_instant(end) catch { blood_tempo.core.Invalid { .. } => return .None }
+priv fn span_from(c: std.json.Cursor) -> Option<(i64, i64)> fails { blood_tempo.core.Invalid } {
+    let start = blood_tempo.core.str_field(c, "start")?
+    let end = blood_tempo.core.str_field(c, "end")?
+    let start_ns = blood_tempo.core.parse_instant("start", start) catch { blood_tempo.core.Invalid { .. } => return .None }
+    let end_ns = blood_tempo.core.parse_instant("end", end) catch { blood_tempo.core.Invalid { .. } => return .None }
     if end_ns <= start_ns { .None } else { .Some((start_ns, end_ns)) }
 }
 
-priv fn Sample.from_cursor(c: std.json.Cursor) -> Option<Sample> fails { std.json.Bad } {
+priv fn Sample.from_cursor(c: std.json.Cursor) -> Option<Sample> fails { blood_tempo.core.Invalid } {
     let .Some(span) = span_from(c)? else { return .None }
     .Some(Sample {
         start_ms: blood_tempo.core.to_millis(span.0),
         end_ms: blood_tempo.core.to_millis(span.1),
-        category: c.str_or("category", "")?,
+        category: blood_tempo.core.str_field(c, "category")?,
         activity: activity_from(c)?,
     })
 }
 
-priv fn Meeting.from_cursor(c: std.json.Cursor) -> Option<Meeting> fails { std.json.Bad } {
+priv fn Meeting.from_cursor(c: std.json.Cursor) -> Option<Meeting> fails { blood_tempo.core.Invalid } {
     let .Some(span) = span_from(c)? else { return .None }
     .Some(Meeting {
-        id: c.str_or("id", "")?,
-        title: c.str_or("title", "")?,
-        company: c.str_or("company", "")?,
-        client_key: c.str_or("clientKey", "")?,
+        id: blood_tempo.core.str_field(c, "id")?,
+        title: blood_tempo.core.str_field(c, "title")?,
+        company: blood_tempo.core.str_field(c, "company")?,
+        client_key: blood_tempo.core.str_field(c, "clientKey")?,
         start_ns: span.0,
         end_ns: span.1,
-        attendee_domains: strings(c, "attendeeDomains")?,
-        internal: c.bool_or("internal", false)?,
-        cancelled: c.bool_or("cancelled", false)?,
+        attendee_domains: blood_tempo.core.strs_field(c, "attendeeDomains")?,
+        internal: blood_tempo.core.bool_field(c, "internal")?,
+        cancelled: blood_tempo.core.bool_field(c, "cancelled")?,
     })
 }
 
 pub fn Context.from_cursor(c: std.json.Cursor) -> Context fails { std.json.Bad, blood_tempo.core.Invalid } {
-    check_schema(c, "startside context", CONTEXT_SCHEMA)?
+    check_schema(c, "context", CONTEXT_SCHEMA)?
     let clients: Vec<Client> = []
     if c.opt_field("clients")? is .Some(list) {
         let it = list
         while it.next_elem()? is .Some(x) {
             clients.push(Client {
-                key: x.str_or("clientKey", "")?,
-                company: x.str_or("company", "")?,
-                company_domain: x.str_or("companyDomain", "")?,
-                domains: strings(x, "domains")?,
-                deal_id: x.str_or("dealId", "")?,
-                deal_name: x.str_or("dealName", "")?,
-                stage: x.str_or("stage", "")?,
-                deal_count: x.i64_or("dealCount", 0)?,
-                amount_nok: x.f64_or("amountNok", 0.0)?,
-                keywords: strings(x, "keywords")?,
+                key: blood_tempo.core.str_field(x, "clientKey")?,
+                company: blood_tempo.core.str_field(x, "company")?,
+                company_domain: blood_tempo.core.str_field(x, "companyDomain")?,
+                domains: blood_tempo.core.strs_field(x, "domains")?,
+                deal_id: blood_tempo.core.str_field(x, "dealId")?,
+                deal_name: blood_tempo.core.str_field(x, "dealName")?,
+                stage: blood_tempo.core.str_field(x, "stage")?,
+                deal_count: blood_tempo.core.i64_field(x, "dealCount")?,
+                amount_nok: blood_tempo.core.f64_field(x, "amountNok")?,
+                keywords: blood_tempo.core.strs_field(x, "keywords")?,
             })
         }
     }
@@ -277,12 +278,12 @@ pub fn Context.from_cursor(c: std.json.Cursor) -> Context fails { std.json.Bad, 
             if Meeting.from_cursor(x)? is .Some(m) { meetings.push(m) }
         }
     }
-    Context { hourly_cost_nok: c.f64_or("hourlyCostNok", 0.0)?, clients, meetings }
+    Context { hourly_cost_nok: blood_tempo.core.f64_field(c, "hourlyCostNok")?, clients, meetings }
 }
 
 /// Reads `{ feed, activities, toggl, context, hourlyCostNok }`. Each part may be left out.
 pub fn Input.from_cursor(c: std.json.Cursor, now_ns: i64) -> Input fails { std.json.Bad, blood_tempo.core.Invalid } {
-    let input = Input { now_ns, hourly_cost_override: c.f64_or("hourlyCostNok", 0.0)? }
+    let input = Input { now_ns, hourly_cost_override: blood_tempo.core.f64_field(c, "hourlyCostNok")? }
     if c.opt_field("feed")? is .Some(x) { input.feed = .Some(Feed.from_cursor(x)?) }
     if c.opt_field("context")? is .Some(x) { input.context = .Some(Context.from_cursor(x)?) }
     if c.opt_field("activities")? is .Some(list) {
@@ -296,9 +297,9 @@ pub fn Input.from_cursor(c: std.json.Cursor, now_ns: i64) -> Input fails { std.j
         let it = list
         while it.next_elem()? is .Some(x) {
             input.projects.push(Project {
-                id: x.i64_or("id", 0)?,
-                name: x.str_or("name", "")?,
-                client_name: x.str_or("client_name", "")?,
+                id: blood_tempo.core.i64_field(x, "id")?,
+                name: blood_tempo.core.str_field(x, "name")?,
+                client_name: blood_tempo.core.str_field(x, "client_name")?,
             })
         }
     }
@@ -578,7 +579,7 @@ priv fn collect_segments(input: Input, booked: Vec<Booked>, now_ms: i64) -> Vec<
     for e in input.entries {
         let _ = blood_tempo.core.stop_ns(e, input.now_ns)?
         let start_ms = blood_tempo.core.to_millis(e.start_ns)
-        let end_ms = std.num.min(start_ms + blood_tempo.core.elapsed(e, input.now_ns) * 1000, now_ms)
+        let end_ms = std.num.min(start_ms + blood_tempo.core.elapsed(e, input.now_ns)? * 1000, now_ms)
         if end_ms <= start_ms { continue }
         out.push(Segment {
             start_ms,
@@ -750,6 +751,25 @@ priv fn match_slice(clients: Vec<Client>, booked: Vec<Booked>, lead: Segment, me
 // ---------------------------------------------------------------------------
 // Report
 
+/// Passes `v` on, or refuses it when it is infinite or not a number. JSON has no way to write
+/// those, so they would come out as `null`.
+priv fn finite(v: f64) -> f64 fails { blood_tempo.core.Invalid } {
+    if !std.f64.is_finite(v) { fail blood_tempo.core.Invalid { message: "an amount in the report is too large" } }
+    v
+}
+
+priv fn check_hourly_cost(v: f64) fails { blood_tempo.core.Invalid } {
+    if !(v >= 0.0 && v <= MAX_HOURLY_COST_NOK) {
+        fail blood_tempo.core.Invalid { message: "\"hourlyCostNok\" must be a number from 0 to 1000000" }
+    }
+}
+
+priv fn check_amount(v: f64) fails { blood_tempo.core.Invalid } {
+    if !(v >= -MAX_AMOUNT_NOK && v <= MAX_AMOUNT_NOK) {
+        fail blood_tempo.core.Invalid { message: "\"amountNok\" must be a number of at most 1000000000000, above or below zero" }
+    }
+}
+
 priv fn nonzero(v: f64) -> Option<f64> { if v == 0.0 { .None } else { .Some(v) } }
 
 /// Splits a client's seconds over its sources, largest first. The last one takes what rounding
@@ -773,14 +793,14 @@ priv fn source_breakdown(sources: Map<str, i64>, total: i64) -> Map<str, i64> {
     out
 }
 
-priv fn client_report(t: Tally, seconds: i64, hourly_cost: f64) -> ClientReport {
+priv fn client_report(t: Tally, seconds: i64, hourly_cost: f64) -> ClientReport fails { blood_tempo.core.Invalid } {
     let toggl = std.num.min(seconds, round_ms(t.toggl_ms))
     let meeting = std.num.min(seconds, round_ms(t.meeting_ms))
     let hours = seconds.to_f64() / 3600.0
-    let cost = hours * hourly_cost
+    let cost = finite(hours * hourly_cost)?
     let amount = t.client.amount_nok
     let priced = amount > 0.0
-    let margin_pct = if priced { round1((amount - cost) / amount * 100.0) } else { 0.0 }
+    let margin_pct = if priced { finite(round1((amount - cost) / amount * 100.0))? } else { 0.0 }
     ClientReport {
         client_key: t.client.key.clone(),
         company: if t.client.company.is_empty() { t.client.key.clone() } else { t.client.company.clone() },
@@ -795,9 +815,9 @@ priv fn client_report(t: Tally, seconds: i64, hourly_cost: f64) -> ClientReport 
         toggl_seconds: toggl,
         auto_seconds: seconds - toggl,
         source_breakdown: source_breakdown(t.sources, seconds),
-        effective_hourly_rate_nok: if priced { nonzero(round1(amount / hours)) } else { .None },
-        estimated_cost_nok: nonzero(round2(cost)),
-        estimated_margin_nok: if priced { nonzero(round2(amount - cost)) } else { .None },
+        effective_hourly_rate_nok: if priced { nonzero(finite(round1(amount / hours))?) } else { .None },
+        estimated_cost_nok: nonzero(finite(round2(cost))?),
+        estimated_margin_nok: if priced { nonzero(finite(round2(amount - cost))?) } else { .None },
         margin_pct: nonzero(margin_pct),
         margin_health: margin_health(amount, margin_pct),
         confidence: t.confidence.label(),
@@ -813,6 +833,9 @@ priv fn client_report(t: Tally, seconds: i64, hourly_cost: f64) -> ClientReport 
 pub fn compute(input: Input) -> Report fails { blood_tempo.core.Invalid } {
     let now_ms = blood_tempo.core.to_millis(input.now_ns)
     let ctx = input.context.clone().unwrap_or(Context {})
+    check_hourly_cost(input.hourly_cost_override)?
+    check_hourly_cost(ctx.hourly_cost_nok)?
+    for c in ctx.clients { check_amount(c.amount_nok)? }
     let hourly_cost = if input.hourly_cost_override > 0.0 {
         input.hourly_cost_override
     } else if ctx.hourly_cost_nok > 0.0 {
@@ -878,7 +901,7 @@ pub fn compute(input: Input) -> Report fails { blood_tempo.core.Invalid } {
     let clients: Vec<ClientReport> = []
     let n = totals.tallies.len()
     for i in 0..n {
-        if seconds[i] > 0 { clients.push(client_report(totals.tallies[i], seconds[i], hourly_cost)) }
+        if seconds[i] > 0 { clients.push(client_report(totals.tallies[i], seconds[i], hourly_cost)?) }
     }
     clients.sort_by { a, b =>
         let by_secs = std.Ord.cmp(b.attributed_seconds, a.attributed_seconds)
@@ -949,11 +972,11 @@ pub fn compute(input: Input) -> Report fails { blood_tempo.core.Invalid } {
         unattributed_seconds,
         attribution_coverage_pct: if work > 0 { round1(attributed.to_f64() / work.to_f64() * 100.0) } else { 0.0 },
         zero_manual_timer_pct: if attributed > 0 { round1(auto.to_f64() / attributed.to_f64() * 100.0) } else { 0.0 },
-        total_deal_value_nok: if priced { round2(deal_value) } else { 0.0 },
-        total_estimated_cost_nok: if priced { round2(priced_cost) } else { 0.0 },
-        total_estimated_margin_nok: if priced { round2(deal_value - priced_cost) } else { 0.0 },
-        blended_effective_rate_nok: if priced { round1(deal_value / priced_hours) } else { 0.0 },
-        blended_margin_pct: if priced { round1((deal_value - priced_cost) / deal_value * 100.0) } else { 0.0 },
+        total_deal_value_nok: if priced { finite(round2(deal_value))? } else { 0.0 },
+        total_estimated_cost_nok: if priced { finite(round2(priced_cost))? } else { 0.0 },
+        total_estimated_margin_nok: if priced { finite(round2(deal_value - priced_cost))? } else { 0.0 },
+        blended_effective_rate_nok: if priced { finite(round1(deal_value / priced_hours))? } else { 0.0 },
+        blended_margin_pct: if priced { finite(round1((deal_value - priced_cost) / deal_value * 100.0))? } else { 0.0 },
         clients,
         unattributed,
     }

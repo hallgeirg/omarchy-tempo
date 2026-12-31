@@ -55,14 +55,16 @@ pub struct Merged { pub entries: Vec<Entry>, pub current: Option<Entry> }
 
 pub fn check_instant(ns: i64) -> i64 fails { Invalid } {
     if ns > MAX_INSTANT_NS || ns < -MAX_INSTANT_NS {
-        fail Invalid { message: "instant is outside the supported range" }
+        fail Invalid { message: "a date is outside the supported range, about 1681 to 2258" }
     }
     ns
 }
 
-pub fn parse_instant(s: str) -> i64 fails { Invalid } {
+/// Reads the timestamp of the input field `field`. The message names the field and the format,
+/// never the text that was there.
+pub fn parse_instant(field: str, s: str) -> i64 fails { Invalid } {
     let t = std.time.parse_rfc3339(s) catch {
-        std.Malformed { .. } => fail Invalid { message: "not an RFC 3339 timestamp" }
+        std.Malformed { .. } => fail Invalid { message: "\"$field\" must be an RFC 3339 timestamp" }
     }
     check_instant(t.ns)?
 }
@@ -83,23 +85,60 @@ pub fn whole_seconds(ns: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Reading fields. A field that is absent or `null` gives the zero value. One of the wrong type is
+// refused by name, and the message never holds the value.
+
+priv fn wrong_type(field: str, want: str) -> Invalid { Invalid { message: "\"$field\" must be $want" } }
+
+pub fn opt_str_field(c: std.json.Cursor, field: str) -> Option<str> fails { Invalid } {
+    c.opt_str(field) catch { std.json.Bad { .. } => fail wrong_type(field, "a string") }
+}
+
+pub fn opt_i64_field(c: std.json.Cursor, field: str) -> Option<i64> fails { Invalid } {
+    c.opt_i64(field) catch { std.json.Bad { .. } => fail wrong_type(field, "a 64-bit integer") }
+}
+
+pub fn str_field(c: std.json.Cursor, field: str) -> str fails { Invalid } { opt_str_field(c, field)? ?? "" }
+
+pub fn i64_field(c: std.json.Cursor, field: str) -> i64 fails { Invalid } { opt_i64_field(c, field)? ?? 0 }
+
+pub fn u64_field(c: std.json.Cursor, field: str) -> u64 fails { Invalid } {
+    c.u64_or(field, 0) catch { std.json.Bad { .. } => fail wrong_type(field, "an integer of zero or more") }
+}
+
+pub fn f64_field(c: std.json.Cursor, field: str) -> f64 fails { Invalid } {
+    c.f64_or(field, 0.0) catch { std.json.Bad { .. } => fail wrong_type(field, "a number") }
+}
+
+pub fn bool_field(c: std.json.Cursor, field: str) -> bool fails { Invalid } {
+    c.bool_or(field, false) catch { std.json.Bad { .. } => fail wrong_type(field, "true or false") }
+}
+
+pub fn strs_field(c: std.json.Cursor, field: str) -> Vec<str> fails { Invalid } {
+    try {
+        let .Some(list) = c.opt_field(field)? else { return [] }
+        list.decode<Vec<str>>()?
+    } catch { std.json.Bad { .. } => fail wrong_type(field, "a list of strings") }
+}
+
+// ---------------------------------------------------------------------------
 // Entries
 
 /// Reads one Toggl entry. Absent and `null` fields take Go's zero values, except `start`,
 /// which is required.
 pub fn Entry.from_cursor(c: std.json.Cursor) -> Entry fails { std.json.Bad, Invalid } {
-    let .Some(start) = c.opt_str("start")? else {
+    let .Some(start) = opt_str_field(c, "start")? else {
         fail Invalid { message: "time entry has no start" }
     }
     Entry {
-        id: c.i64_or("id", 0)?,
-        description: c.str_or("description", "")?,
-        workspace: c.i64_or("workspace_id", 0)?,
-        wid: c.i64_or("wid", 0)?,
-        project: c.opt_i64("project_id")?,
-        pid: c.opt_i64("pid")?,
-        start_ns: parse_instant(start)?,
-        duration: c.i64_or("duration", 0)?,
+        id: i64_field(c, "id")?,
+        description: str_field(c, "description")?,
+        workspace: i64_field(c, "workspace_id")?,
+        wid: i64_field(c, "wid")?,
+        project: opt_i64_field(c, "project_id")?,
+        pid: opt_i64_field(c, "pid")?,
+        start_ns: parse_instant("start", start)?,
+        duration: i64_field(c, "duration")?,
         deleted: c.opt_field("server_deleted_at")?.is_some(),
     }
 }
@@ -111,18 +150,21 @@ pub fn normalize(move e: Entry) -> Entry {
     Entry { workspace, project, ..e }
 }
 
-/// Seconds tracked so far. A running entry counts up to `now_ns`; nothing is negative.
-pub fn elapsed(e: Entry, now_ns: i64) -> i64 {
-    if e.duration < 0 {
-        std.num.max(0, whole_seconds(now_ns - e.start_ns))
-    } else {
-        e.duration
+/// Seconds tracked so far. A running entry counts up to `now_ns`, and one that starts later
+/// counts nothing. Fails when the span doesn't fit in 64 bits of nanoseconds, about 292 years.
+pub fn elapsed(e: Entry, now_ns: i64) -> i64 fails { Invalid } {
+    if e.duration >= 0 { return e.duration }
+    if now_ns <= e.start_ns { return 0 }
+    let span = std.i64.checked_sub(now_ns, e.start_ns) catch {
+        std.Overflow { .. } => fail Invalid { message: "time entry duration is too long" }
     }
+    whole_seconds(span)
 }
 
 /// Where the entry ends. Fails when start plus duration leaves the supported range.
 pub fn stop_ns(e: Entry, now_ns: i64) -> i64 fails { Invalid } {
-    let span = std.i64.checked_mul(elapsed(e, now_ns), NS_PER_SEC) catch {
+    let secs = elapsed(e, now_ns)?
+    let span = std.i64.checked_mul(secs, NS_PER_SEC) catch {
         std.Overflow { .. } => fail Invalid { message: "time entry duration is too long" }
     }
     let stop = std.i64.checked_add(e.start_ns, span) catch {
@@ -168,39 +210,41 @@ pub fn date_at(tz: time.TimeZone, ns: i64) -> std.time.Date {
     std.time.civil_from_days(std.i64.div_floor(local, SECS_PER_DAY))
 }
 
-/// The first instant of a local calendar date.
+/// The next instant after `ns` where the local date changes.
 ///
-/// It is midnight, unless the clocks skip it. In Cairo or Havana the spring change starts at
-/// 00:00, so the day begins at 01:00. Where midnight happens twice, the day begins at the first.
-pub fn day_start(tz: time.TimeZone, day: std.time.Date) -> i64 {
-    let local = std.time.days_from_civil(day) * SECS_PER_DAY
-    let zone = match tz.resolve_local(local) {
-        .Unique(z) => z,
-        .Ambiguous { earlier, .. } => earlier,
-        .Gap { before, .. } => before,
-    }
-    (local - zone.offset_secs.to_i64()) * NS_PER_SEC
-}
-
-/// The day whose `[day_start(d), day_start(d + 1))` holds `ns`. It differs from `date_at` only
-/// where clocks turn back across midnight, which would otherwise put a date on the list twice.
-priv fn day_holding(tz: time.TimeZone, ns: i64) -> std.time.Date {
+/// Midnight is not the only such place. Clocks that jump over midnight start the new date late,
+/// and clocks that turn back across it bring the old date back.
+priv fn next_date_change(tz: time.TimeZone, ns: i64) -> i64 {
     let day = date_at(tz, ns)
-    while day_start(tz, day) > ns { day = std.time.add_days(day, -1) }
-    while day_start(tz, std.time.add_days(day, 1)) <= ns { day = std.time.add_days(day, 1) }
-    day
+    let midnight = std.time.days_from_civil(std.time.add_days(day, 1)) * SECS_PER_DAY
+    let from = std.i64.div_floor(ns, NS_PER_SEC)
+    while true {
+        let offset = tz.offset_at(from).offset_secs
+        let to = midnight - offset.to_i64()
+        if tz.offset_at(to).offset_secs == offset { return to * NS_PER_SEC }
+        // The clocks change before that midnight. No zone changes twice in the same week, so
+        // halving the span finds the one change in it.
+        let before = from
+        let after = to
+        while after - before > 1 {
+            let middle = before + (after - before) / 2
+            if tz.offset_at(middle).offset_secs == offset { before = middle } else { after = middle }
+        }
+        if date_at(tz, after * NS_PER_SEC) != day { return after * NS_PER_SEC }
+        from = after
+    }
+    ns
 }
 
-/// Cuts `[start_ns, end_ns)` at every local day boundary. The segments touch, are never empty,
-/// and add up to exactly `end_ns - start_ns`.
+/// Cuts `[start_ns, end_ns)` wherever the local date changes. The segments touch, are never
+/// empty, and add up to exactly `end_ns - start_ns`. Where clocks turn back across midnight, two
+/// segments can have the same date.
 pub fn split_days(tz: time.TimeZone, start_ns: i64, end_ns: i64) -> Vec<DaySegment> {
     let out: Vec<DaySegment> = []
     let at = start_ns
     while at < end_ns {
-        let day = day_holding(tz, at)
-        let next = day_start(tz, std.time.add_days(day, 1))
-        let end = std.num.min(next, end_ns)
-        out.push(DaySegment { day, start_ns: at, end_ns: end })
+        let end = std.num.min(next_date_change(tz, at), end_ns)
+        out.push(DaySegment { day: date_at(tz, at), start_ns: at, end_ns: end })
         at = end
     }
     out
@@ -212,21 +256,31 @@ priv fn days_since_monday(d: std.time.Date) -> i64 {
     }
 }
 
-/// Go's `daily`: seconds per local day for the last seven days, and since Monday. Time after
-/// `now_ns` never counts.
+/// Go's `daily`: seconds per local date for the last seven days, and since Monday. Time after
+/// `now_ns` never counts. The totals are sums of `split_days` segments, so the two always agree.
 pub fn daily(tz: time.TimeZone, entries: Vec<Entry>, now_ns: i64) -> Daily fails { Invalid } {
-    let today = date_at(tz, now_ns)
-    let monday = day_start(tz, std.time.add_days(today, -days_since_monday(today)))
-    let days: Vec<DayTotal> = []
-    for i: i64 in 0..7 {
-        let day = std.time.add_days(today, i - 6)
-        let begin = day_start(tz, day)
-        let end = std.num.min(day_start(tz, std.time.add_days(day, 1)), now_ns)
-        let seconds: i64 = 0
-        for e in entries { seconds += overlap(e, begin, end, now_ns)? }
-        days.push(DayTotal { day, seconds })
-    }
+    let today = std.time.days_from_civil(date_at(tz, now_ns))
+    let monday = today - days_since_monday(std.time.civil_from_days(today))
+    // Nine days back is before all seven dates, whatever the clocks did in between.
+    let floor_ns = now_ns - 9 * SECS_PER_DAY * NS_PER_SEC
+    let totals: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
     let week_seconds: i64 = 0
-    for e in entries { week_seconds += overlap(e, monday, now_ns, now_ns)? }
+    for e in entries {
+        let spans: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+        let week_ns: i64 = 0
+        let end = std.num.min(stop_ns(e, now_ns)?, now_ns)
+        for s in split_days(tz, std.num.max(e.start_ns, floor_ns), end) {
+            let day = std.time.days_from_civil(s.day)
+            if day >= monday && day < monday + 7 { week_ns += s.duration_ns() }
+            if day > today - 7 && day <= today { spans[(day - today + 6).to_u64()] += s.duration_ns() }
+        }
+        // Whole seconds per entry and date, as Go counts them.
+        for i in 0..spans.len() { totals[i] += whole_seconds(spans[i]) }
+        week_seconds += whole_seconds(week_ns)
+    }
+    let days: Vec<DayTotal> = []
+    for i in 0..totals.len() {
+        days.push(DayTotal { day: std.time.civil_from_days(today - 6 + i.to_i64()), seconds: totals[i] })
+    }
     Daily { days, week_seconds }
 }
