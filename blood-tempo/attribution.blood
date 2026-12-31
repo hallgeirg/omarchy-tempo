@@ -1,0 +1,985 @@
+/// Client and margin attribution, ported from `ComputeAttribution` in `src/attribution.go`.
+///
+/// Reported and observed Workweek intervals, local activity samples, cached Toggl entries and
+/// calendar meetings share one millisecond timeline. Each slice of it is counted once. `compute`
+/// has no `needs`: the same input always gives the same report.
+namespace blood_tempo.attribution
+
+pub const FEED_SCHEMA: str = "workweek-attribution-feed/1"
+pub const CONTEXT_SCHEMA: str = "startside-attribution-context/1"
+pub const REPORT_SCHEMA: str = "attribution-report/1"
+pub const DEFAULT_HOURLY_COST_NOK: f64 = 1450.0
+pub const ADJACENT_WINDOW_MS: i64 = 900_000
+pub const MAX_REASONS: u64 = 6
+
+/// The highest hourly cost and deal amount that are accepted, in NOK. Within them, no cost, margin
+/// or total can leave the range of `f64`.
+pub const MAX_HOURLY_COST_NOK: f64 = 1_000_000.0
+pub const MAX_AMOUNT_NOK: f64 = 1_000_000_000_000.0
+
+/// Epoch milliseconds outside this range are refused, so sums over the timeline can't overflow.
+pub const MAX_INSTANT_MS: i64 = 9_100_000_000_000
+
+// ---------------------------------------------------------------------------
+// Input
+
+@derive(std.Eq, std.Show)
+pub struct Interval {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub category: str = "",
+    pub source: str = "",
+    pub activity: blood_tempo.redaction.Activity,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Feed {
+    pub revision: u64 = 0,
+    pub approved: bool = false,
+    pub intervals: Vec<Interval> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Sample {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub category: str = "",
+    pub activity: blood_tempo.redaction.Activity,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Client {
+    pub key: str,
+    pub company: str = "",
+    pub company_domain: str = "",
+    pub domains: Vec<str> = [],
+    pub deal_id: str = "",
+    pub deal_name: str = "",
+    pub stage: str = "",
+    pub deal_count: i64 = 0,
+    pub amount_nok: f64 = 0.0,
+    pub keywords: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Meeting {
+    pub id: str = "",
+    pub title: str = "",
+    pub company: str = "",
+    pub client_key: str = "",
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub attendee_domains: Vec<str> = [],
+    pub internal: bool = false,
+    pub cancelled: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Context {
+    pub hourly_cost_nok: f64 = 0.0,
+    pub clients: Vec<Client> = [],
+    pub meetings: Vec<Meeting> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Project { pub id: i64, pub name: str = "", pub client_name: str = "" }
+
+/// Everything one report is computed from.
+@derive(std.Eq, std.Show)
+pub struct Input {
+    pub now_ns: i64,
+    pub feed: Option<Feed> = .None,
+    pub samples: Vec<Sample> = [],
+    pub projects: Vec<Project> = [],
+    pub entries: Vec<blood_tempo.core.Entry> = [],
+    pub context: Option<Context> = .None,
+    /// Replaces the hourly cost in `context` when above zero.
+    pub hourly_cost_override: f64 = 0.0,
+}
+
+// ---------------------------------------------------------------------------
+// Report. Optional fields are left out of the JSON where Go's `omitempty` leaves them out.
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClientReport {
+    pub client_key: str,
+    pub company: str,
+    @std.Json(omit_empty: true) pub deal_id: str,
+    @std.Json(omit_empty: true) pub deal_name: str,
+    @std.Json(omit_empty: true) pub stage: str,
+    @std.Json(omit_empty: true) pub deal_count: Option<i64>,
+    @std.Json(omit_empty: true) pub deal_amount_nok: Option<f64>,
+    pub attributed_seconds: i64,
+    pub meeting_seconds: i64,
+    pub deep_work_seconds: i64,
+    pub toggl_seconds: i64,
+    pub auto_seconds: i64,
+    @std.Json(omit_empty: true) pub source_breakdown: Map<str, i64>,
+    @std.Json(omit_empty: true) pub effective_hourly_rate_nok: Option<f64>,
+    @std.Json(omit_empty: true) pub estimated_cost_nok: Option<f64>,
+    @std.Json(omit_empty: true) pub estimated_margin_nok: Option<f64>,
+    @std.Json(omit_empty: true) pub margin_pct: Option<f64>,
+    @std.Json(omit_empty: true) pub margin_health: str,
+    @std.Json(omit_empty: true) pub confidence: str,
+    @std.Json(omit_empty: true) pub reasons: Vec<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Bucket {
+    pub label: str,
+    @std.Json(omit_empty: true) pub app: str,
+    @std.Json(omit_empty: true) pub host: str,
+    @std.Json(omit_empty: true) pub source: str,
+    pub seconds: i64,
+    pub reason: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Report {
+    pub schema: str,
+    pub generated_at: str,
+    @std.Json(omit_empty: true) pub window_start: str,
+    @std.Json(omit_empty: true) pub window_end: str,
+    pub producer: str,
+    pub sources: Vec<str>,
+    @std.Json(omit_empty: true) pub workweek_revision: Option<u64>,
+    @std.Json(omit_empty: true) pub workweek_approved: Option<bool>,
+    pub workweek_feed_status: str,
+    pub hourly_cost_nok: f64,
+    pub total_seconds: i64,
+    pub attributed_seconds: i64,
+    pub auto_attributed_seconds: i64,
+    pub manual_toggl_seconds: i64,
+    pub internal_seconds: i64,
+    pub idle_seconds: i64,
+    pub unattributed_seconds: i64,
+    pub attribution_coverage_pct: f64,
+    pub zero_manual_timer_pct: f64,
+    pub total_deal_value_nok: f64,
+    pub total_estimated_cost_nok: f64,
+    pub total_estimated_margin_nok: f64,
+    pub blended_effective_rate_nok: f64,
+    pub blended_margin_pct: f64,
+    pub clients: Vec<ClientReport>,
+    pub unattributed: Vec<Bucket>,
+}
+
+// ---------------------------------------------------------------------------
+// Reading the JSON contracts
+
+priv fn instant_ms(c: std.json.Cursor, field: str) -> i64 fails { blood_tempo.core.Invalid } {
+    let ms = blood_tempo.core.i64_field(c, field)?
+    if ms > MAX_INSTANT_MS || ms < -MAX_INSTANT_MS {
+        fail blood_tempo.core.Invalid { message: "\"$field\" is outside the supported range, about 1681 to 2258" }
+    }
+    ms
+}
+
+/// The message holds what was wanted, never what was found: that can be anything, even a secret.
+priv fn check_schema(c: std.json.Cursor, what: str, want: str) fails { blood_tempo.core.Invalid } {
+    if blood_tempo.core.str_field(c, "schema")? != want {
+        fail blood_tempo.core.Invalid { message: "\"schema\" in \"$what\" must be \"$want\"" }
+    }
+}
+
+pub fn Feed.from_cursor(c: std.json.Cursor) -> Feed fails { std.json.Bad, blood_tempo.core.Invalid } {
+    check_schema(c, "feed", FEED_SCHEMA)?
+    let intervals: Vec<Interval> = []
+    if c.opt_field("intervals")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(iv) {
+            intervals.push(Interval {
+                start_ms: instant_ms(iv, "startMs")?,
+                end_ms: instant_ms(iv, "endMs")?,
+                category: blood_tempo.core.str_field(iv, "category")?,
+                source: blood_tempo.core.str_field(iv, "source")?,
+                activity: activity_from(iv)?,
+            })
+        }
+    }
+    Feed {
+        revision: blood_tempo.core.u64_field(c, "revision")?,
+        approved: blood_tempo.core.bool_field(c, "participantApproved")?,
+        intervals,
+    }
+}
+
+/// Reads the `app`, `browserHost`, `label` and `hostRedacted` fields shared by both sources.
+pub fn activity_from(c: std.json.Cursor) -> blood_tempo.redaction.Activity fails { blood_tempo.core.Invalid } {
+    blood_tempo.redaction.Activity {
+        app: blood_tempo.core.str_field(c, "app")?,
+        host: blood_tempo.core.str_field(c, "browserHost")?,
+        label: blood_tempo.core.str_field(c, "label")?,
+        redacted: blood_tempo.core.bool_field(c, "hostRedacted")?,
+    }
+}
+
+/// `start` and `end`, or `.None` when one can't be read or the span is empty. Like Go, both
+/// readers below skip such a row instead of refusing the whole input.
+priv fn span_from(c: std.json.Cursor) -> Option<(i64, i64)> fails { blood_tempo.core.Invalid } {
+    let start = blood_tempo.core.str_field(c, "start")?
+    let end = blood_tempo.core.str_field(c, "end")?
+    let start_ns = blood_tempo.core.parse_instant("start", start) catch { blood_tempo.core.Invalid { .. } => return .None }
+    let end_ns = blood_tempo.core.parse_instant("end", end) catch { blood_tempo.core.Invalid { .. } => return .None }
+    if end_ns <= start_ns { .None } else { .Some((start_ns, end_ns)) }
+}
+
+priv fn Sample.from_cursor(c: std.json.Cursor) -> Option<Sample> fails { blood_tempo.core.Invalid } {
+    let .Some(span) = span_from(c)? else { return .None }
+    .Some(Sample {
+        start_ms: blood_tempo.core.to_millis(span.0),
+        end_ms: blood_tempo.core.to_millis(span.1),
+        category: blood_tempo.core.str_field(c, "category")?,
+        activity: activity_from(c)?,
+    })
+}
+
+priv fn Meeting.from_cursor(c: std.json.Cursor) -> Option<Meeting> fails { blood_tempo.core.Invalid } {
+    let .Some(span) = span_from(c)? else { return .None }
+    .Some(Meeting {
+        id: blood_tempo.core.str_field(c, "id")?,
+        title: blood_tempo.core.str_field(c, "title")?,
+        company: blood_tempo.core.str_field(c, "company")?,
+        client_key: blood_tempo.core.str_field(c, "clientKey")?,
+        start_ns: span.0,
+        end_ns: span.1,
+        attendee_domains: blood_tempo.core.strs_field(c, "attendeeDomains")?,
+        internal: blood_tempo.core.bool_field(c, "internal")?,
+        cancelled: blood_tempo.core.bool_field(c, "cancelled")?,
+    })
+}
+
+pub fn Context.from_cursor(c: std.json.Cursor) -> Context fails { std.json.Bad, blood_tempo.core.Invalid } {
+    check_schema(c, "context", CONTEXT_SCHEMA)?
+    let clients: Vec<Client> = []
+    if c.opt_field("clients")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            clients.push(Client {
+                key: blood_tempo.core.str_field(x, "clientKey")?,
+                company: blood_tempo.core.str_field(x, "company")?,
+                company_domain: blood_tempo.core.str_field(x, "companyDomain")?,
+                domains: blood_tempo.core.strs_field(x, "domains")?,
+                deal_id: blood_tempo.core.str_field(x, "dealId")?,
+                deal_name: blood_tempo.core.str_field(x, "dealName")?,
+                stage: blood_tempo.core.str_field(x, "stage")?,
+                deal_count: blood_tempo.core.i64_field(x, "dealCount")?,
+                amount_nok: blood_tempo.core.f64_field(x, "amountNok")?,
+                keywords: blood_tempo.core.strs_field(x, "keywords")?,
+            })
+        }
+    }
+    let meetings: Vec<Meeting> = []
+    if c.opt_field("meetings")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            if Meeting.from_cursor(x)? is .Some(m) { meetings.push(m) }
+        }
+    }
+    Context { hourly_cost_nok: blood_tempo.core.f64_field(c, "hourlyCostNok")?, clients, meetings }
+}
+
+/// Reads `{ feed, activities, toggl, context, hourlyCostNok }`. Each part may be left out.
+pub fn Input.from_cursor(c: std.json.Cursor, now_ns: i64) -> Input fails { std.json.Bad, blood_tempo.core.Invalid } {
+    let input = Input { now_ns, hourly_cost_override: blood_tempo.core.f64_field(c, "hourlyCostNok")? }
+    if c.opt_field("feed")? is .Some(x) { input.feed = .Some(Feed.from_cursor(x)?) }
+    if c.opt_field("context")? is .Some(x) { input.context = .Some(Context.from_cursor(x)?) }
+    if c.opt_field("activities")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            if Sample.from_cursor(x)? is .Some(s) { input.samples.push(s) }
+        }
+    }
+    let .Some(toggl) = c.opt_field("toggl")? else { return input }
+    if toggl.opt_field("projects")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            input.projects.push(Project {
+                id: blood_tempo.core.i64_field(x, "id")?,
+                name: blood_tempo.core.str_field(x, "name")?,
+                client_name: blood_tempo.core.str_field(x, "client_name")?,
+            })
+        }
+    }
+    if toggl.opt_field("entries")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) {
+            input.entries.push(blood_tempo.core.Entry.from_cursor(x)?)
+        }
+    }
+    input
+}
+
+// ---------------------------------------------------------------------------
+// Rounding
+
+pub fn round1(v: f64) -> f64 { std.f64.round(v * 10.0) / 10.0 }
+pub fn round2(v: f64) -> f64 { std.f64.round(v * 100.0) / 100.0 }
+
+pub fn round_ms(ms: i64) -> i64 { if ms <= 0 { 0 } else { (ms + 500) / 1000 } }
+
+/// Turns millisecond buckets into whole seconds by largest remainder, in the order given. The
+/// result adds up to `round_ms` of the total, which rounding each bucket alone would not.
+pub fn apportion(buckets: Vec<(str, i64)>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let order: Vec<u64> = []
+    let total: i64 = 0
+    let floors: i64 = 0
+    for i in 0..buckets.len() {
+        let ms = std.num.max(buckets[i].1, 0)
+        total += ms
+        floors += ms / 1000
+        out.push(ms / 1000)
+        if ms > 0 { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let by_rest = std.Ord.cmp(buckets[b].1 % 1000, buckets[a].1 % 1000)
+        if by_rest == .Equal { std.text.cmp(buckets[a].0, buckets[b].0) } else { by_rest }
+    }
+    let left = round_ms(total) - floors
+    for i in order {
+        if left <= 0 { break }
+        out[i] += 1
+        left -= 1
+    }
+    out
+}
+
+pub fn margin_health(deal_amount_nok: f64, margin_pct: f64) -> str {
+    if deal_amount_nok <= 0.0 { "unpriced" }
+    else if margin_pct >= 50.0 { "healthy" }
+    else if margin_pct >= 25.0 { "watch" }
+    else { "at_risk" }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Confidence { Low, Medium, High }
+
+priv fn Confidence.rank(c: Confidence) -> u64 { match c { .Low => 1, .Medium => 2, .High => 3 } }
+priv fn Confidence.label(c: Confidence) -> str {
+    match c { .Low => "low", .Medium => "medium", .High => "high" }
+}
+
+// ---------------------------------------------------------------------------
+// Matching clients
+
+pub fn match_domain(clients: Vec<Client>, host: str) -> Option<Client> {
+    if host.is_empty() { return .None }
+    for c in clients {
+        if blood_tempo.redaction.host_matches(host, c.company_domain) { return .Some(c.clone()) }
+        for d in c.domains {
+            if blood_tempo.redaction.host_matches(host, d) { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct KeywordHit { pub client: Client, pub keyword: str }
+
+/// The client with the longest keyword that stands in `text` as a word. The first one wins a tie.
+pub fn match_keywords(clients: Vec<Client>, text: str) -> Option<KeywordHit> {
+    let best: Option<KeywordHit> = .None
+    let best_len: u64 = 0
+    for c in clients {
+        for kw in c.keywords {
+            if kw.len() > best_len && blood_tempo.redaction.contains_word(text, kw) {
+                best_len = kw.len()
+                best = .Some(KeywordHit { client: c.clone(), keyword: kw.clone() })
+            }
+        }
+    }
+    best
+}
+
+/// The client a meeting belongs to: its own key, then attendee domains, then keywords in the title.
+pub fn match_meeting(clients: Vec<Client>, m: Meeting) -> Option<Client> {
+    if m.internal { return .None }
+    if !m.client_key.is_empty() {
+        let found: Option<Client> = .None
+        // The last client with the key, as in Go's `clientByKey` map.
+        for c in clients { if c.key == m.client_key { found = .Some(c.clone()) } }
+        if found is .Some(c) { return .Some(c) }
+        return .Some(Client { key: m.client_key.clone(), company: m.company.clone() })
+    }
+    for d in m.attendee_domains {
+        if match_domain(clients, d) is .Some(c) { return .Some(c) }
+    }
+    for c in clients {
+        for kw in c.keywords {
+            if blood_tempo.redaction.contains_word(m.title, kw) { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Timeline
+
+/// One source's claim on a stretch of time. The lowest `priority` decides a slice.
+priv struct Segment {
+    start_ms: i64,
+    end_ms: i64,
+    priority: u64,
+    source: str,
+    category: str,
+    activity: blood_tempo.redaction.Activity,
+    /// The Toggl client, project and description, for a manual entry.
+    toggl_text: str = "",
+    manual: bool = false,
+}
+
+/// A meeting that has begun, cut at `now`, with its client looked up once.
+priv struct Booked {
+    title: str,
+    id: str,
+    internal: bool,
+    start_ms: i64,
+    end_ms: i64,
+    client: Option<Client>,
+}
+
+priv struct Tally {
+    client: Client,
+    confidence: Confidence,
+    total_ms: i64 = 0,
+    meeting_ms: i64 = 0,
+    toggl_ms: i64 = 0,
+    sources: Map<str, i64>,
+    reasons: Vec<str> = [],
+}
+
+priv struct Spill { bucket: Bucket, key: str, ms: i64 }
+
+/// How one slice counts towards a client.
+priv struct Hit {
+    client: Client,
+    meeting: bool,
+    manual: bool,
+    source: str,
+    confidence: Confidence,
+    reason: str,
+}
+
+priv struct Totals {
+    tallies: Vec<Tally> = [],
+    spills: Vec<Spill> = [],
+    tally_at: Map<str, u64>,
+    spill_at: Map<str, u64>,
+    internal_ms: i64 = 0,
+    idle_ms: i64 = 0,
+}
+
+priv fn Totals.add_client(mut t: Totals, hit: Hit, ms: i64) {
+    let at = t.tally_at.lookup(hit.client.key) ?? t.tallies.len()
+    if at == t.tallies.len() {
+        t.tally_at.insert(hit.client.key.clone(), at)
+        t.tallies.push(Tally {
+            client: hit.client.clone(),
+            confidence: hit.confidence,
+            sources: Map.new(),
+        })
+    }
+    let before = t.tallies[at].sources.lookup(hit.source) ?? 0
+    t.tallies[at].sources.insert(hit.source.clone(), before + ms)
+    t.tallies[at].total_ms += ms
+    if hit.meeting { t.tallies[at].meeting_ms += ms }
+    if hit.manual { t.tallies[at].toggl_ms += ms }
+    if hit.confidence.rank() > t.tallies[at].confidence.rank() {
+        t.tallies[at].confidence = hit.confidence
+    }
+    if t.tallies[at].reasons.len() < MAX_REASONS && !t.tallies[at].reasons.contains(hit.reason) {
+        t.tallies[at].reasons.push(hit.reason.clone())
+    }
+}
+
+priv fn Totals.add_unattributed(mut t: Totals, a: blood_tempo.redaction.Activity, source: str, reason: str, ms: i64) {
+    let label = if blood_tempo.redaction.trim(a.label).is_empty() { "Unattributed activity" } else { a.label.clone() }
+    let key = "$label|${a.app}|${a.host}|$reason"
+    let at = t.spill_at.lookup(key) ?? t.spills.len()
+    if at == t.spills.len() {
+        t.spill_at.insert(key.clone(), at)
+        let bucket = Bucket {
+            label, app: a.app.clone(), host: a.host.clone(), source: source.clone(), seconds: 0,
+            reason: reason.clone(),
+        }
+        t.spills.push(Spill { bucket, key, ms: 0 })
+    }
+    t.spills[at].ms += ms
+}
+
+priv fn book_meetings(ctx: Context, now_ms: i64) -> Vec<Booked> {
+    let out: Vec<Booked> = []
+    for m in ctx.meetings {
+        if m.cancelled || m.end_ns <= m.start_ns { continue }
+        let start_ms = blood_tempo.core.to_millis(m.start_ns)
+        // A meeting that hasn't started is no work yet, and one under way counts up to now.
+        let end_ms = std.num.min(blood_tempo.core.to_millis(m.end_ns), now_ms)
+        if end_ms <= start_ms { continue }
+        out.push(Booked {
+            title: m.title.clone(),
+            id: m.id.clone(),
+            internal: m.internal,
+            start_ms,
+            end_ms,
+            client: match_meeting(ctx.clients, m),
+        })
+    }
+    out
+}
+
+priv fn toggl_text(e: blood_tempo.core.Entry, projects: Vec<Project>) -> str {
+    let name = ""
+    let client = ""
+    if e.project is .Some(id) {
+        // The last project with the id, as in Go's `projectByID` map.
+        for p in projects {
+            if p.id == id {
+                name = p.name.clone()
+                client = p.client_name.clone()
+            }
+        }
+    }
+    blood_tempo.redaction.trim("$client $name ${e.description}")
+}
+
+priv fn collect_segments(input: Input, booked: Vec<Booked>, now_ms: i64) -> Vec<Segment> fails { blood_tempo.core.Invalid } {
+    let out: Vec<Segment> = []
+    if input.feed is .Some(feed) {
+        for iv in feed.intervals {
+            let end_ms = std.num.min(iv.end_ms, now_ms)
+            if end_ms <= iv.start_ms { continue }
+            let reported = iv.source == "reported"
+            out.push(Segment {
+                start_ms: iv.start_ms,
+                end_ms,
+                // Idle ranks after real work and before the calendar, so that time away from the
+                // machine is never billed because a meeting was booked.
+                priority: if iv.category == "Idle" { 5 } else if reported { 1 } else { 2 },
+                source: if reported { "workweek_reported" } else { "workweek_observed" },
+                category: iv.category.clone(),
+                activity: blood_tempo.redaction.sanitize(iv.activity),
+            })
+        }
+    }
+    for s in input.samples {
+        let end_ms = std.num.min(s.end_ms, now_ms)
+        if end_ms <= s.start_ms { continue }
+        out.push(Segment {
+            start_ms: s.start_ms,
+            end_ms,
+            priority: if s.category == "Idle" { 5 } else { 3 },
+            source: "tempo_activity",
+            category: s.category.clone(),
+            activity: blood_tempo.redaction.sanitize(s.activity),
+        })
+    }
+    for e in input.entries {
+        let _ = blood_tempo.core.stop_ns(e, input.now_ns)?
+        let start_ms = blood_tempo.core.to_millis(e.start_ns)
+        let end_ms = std.num.min(start_ms + blood_tempo.core.elapsed(e, input.now_ns)? * 1000, now_ms)
+        if end_ms <= start_ms { continue }
+        out.push(Segment {
+            start_ms,
+            end_ms,
+            priority: 4,
+            source: "toggl_cached",
+            category: "DeepWork",
+            activity: blood_tempo.redaction.Activity { label: e.description.clone() },
+            toggl_text: toggl_text(e, input.projects),
+            manual: true,
+        })
+    }
+    for m in booked {
+        out.push(Segment {
+            start_ms: m.start_ms,
+            end_ms: m.end_ms,
+            priority: 6,
+            source: "calendar_inferred",
+            category: "Meetings",
+            activity: blood_tempo.redaction.Activity { label: m.title.clone() },
+        })
+    }
+    out
+}
+
+/// Every instant where the answer can change, in order and without repeats.
+priv fn boundaries(segments: Vec<Segment>, booked: Vec<Booked>, now_ms: i64) -> Vec<i64> {
+    let all: Vec<i64> = []
+    for s in segments {
+        all.push(s.start_ms)
+        all.push(s.end_ms)
+    }
+    for m in booked {
+        if m.internal { continue }
+        if m.start_ms - ADJACENT_WINDOW_MS > 0 { all.push(m.start_ms - ADJACENT_WINDOW_MS) }
+        if m.end_ms + ADJACENT_WINDOW_MS <= now_ms { all.push(m.end_ms + ADJACENT_WINDOW_MS) }
+    }
+    all.sort()
+    let out: Vec<i64> = []
+    for b in all { if out.is_empty() || out[out.len() - 1] != b { out.push(b) } }
+    out
+}
+
+/// Whether segment `s` goes before `best`: lower priority number first, then earlier start.
+priv fn outranks(segments: Vec<Segment>, s: u64, best: Option<u64>) -> bool {
+    let .Some(b) = best else { return true }
+    if segments[s].priority != segments[b].priority { return segments[s].priority < segments[b].priority }
+    segments[s].start_ms < segments[b].start_ms
+}
+
+/// The meeting that explains `[t0, t1)`: one with a client, then an internal one, then any.
+/// The earliest start and then the lowest ID break ties.
+priv fn overlapping_meeting(booked: Vec<Booked>, t0: i64, t1: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_rank: u64 = 0
+    for i in 0..booked.len() {
+        if booked[i].start_ms > t0 || booked[i].end_ms < t1 { continue }
+        let rank: u64 = if booked[i].internal { 1 } else if booked[i].client.is_some() { 0 } else { 2 }
+        let better = match best {
+            .None => true,
+            .Some(b) => {
+                if rank != best_rank { rank < best_rank }
+                else if booked[i].start_ms != booked[b].start_ms { booked[i].start_ms < booked[b].start_ms }
+                else { std.text.cmp(booked[i].id, booked[b].id) == .Less }
+            },
+        }
+        if better {
+            best = .Some(i)
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// The nearest client meeting within 15 minutes of the slice, or `.None` when two clients are
+/// equally near.
+priv fn adjacent_meeting(booked: Vec<Booked>, t0: i64, t1: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_gap: i64 = 0
+    let ambiguous = false
+    for i in 0..booked.len() {
+        let .Some(client) = booked[i].client else { continue }
+        let start = booked[i].start_ms
+        let end = booked[i].end_ms
+        let gap: i64 = if t1 <= start && start - t0 <= ADJACENT_WINDOW_MS {
+            start - t1
+        } else if t0 >= end && t1 - end <= ADJACENT_WINDOW_MS {
+            t0 - end
+        } else {
+            continue
+        }
+        let same_client = match best {
+            .None => true,
+            .Some(b) => booked[b].client is .Some(c) && c.key == client.key,
+        }
+        if best.is_none() || gap < best_gap {
+            best = .Some(i)
+            best_gap = gap
+            ambiguous = false
+        } else if gap == best_gap && !same_client {
+            ambiguous = true
+        }
+    }
+    if ambiguous { .None } else { best }
+}
+
+/// Decides one slice from its leading segment. `.None` means that no client matched.
+priv fn match_slice(clients: Vec<Client>, booked: Vec<Booked>, lead: Segment, meeting: Option<u64>, t0: i64, t1: i64) -> Option<Hit> {
+    let in_meeting = lead.category == "Meetings"
+    let source = lead.source.clone()
+    let manual = lead.manual
+
+    // 1. The host belongs to a client.
+    if match_domain(clients, lead.activity.host) is .Some(client) {
+        let hit = Hit {
+            client, meeting: in_meeting, manual, source: source.clone(), confidence: .High,
+            reason: "domain:${lead.activity.host}",
+        }
+        if meeting is .Some(i) && booked[i].client is .Some(other) {
+            if other.key == hit.client.key {
+                hit.meeting = true
+            } else {
+                // One client's site during another client's meeting.
+                hit.meeting = false
+                hit.confidence = .Low
+                hit.reason = "domain:${lead.activity.host} (conflict:calendar:${booked[i].title})"
+            }
+        }
+        return .Some(hit)
+    }
+
+    // 2. A client meeting covers the slice.
+    if meeting is .Some(i) && booked[i].client is .Some(client) {
+        return .Some(Hit {
+            client: client.clone(), meeting: true, manual, source: source.clone(),
+            confidence: if source == "calendar_inferred" { .Medium } else { .High },
+            reason: "calendar:${booked[i].title}",
+        })
+    }
+
+    // 3. The Toggl client, project or description names a client.
+    if manual && match_keywords(clients, lead.toggl_text) is .Some(k) {
+        return .Some(Hit {
+            client: k.client, meeting: false, manual: true, source: source.clone(), confidence: .High,
+            reason: "toggl:${k.keyword}",
+        })
+    }
+
+    // 4. The label names a client.
+    if match_keywords(clients, lead.activity.label) is .Some(k) {
+        return .Some(Hit {
+            client: k.client, meeting: in_meeting, manual, source: source.clone(), confidence: .Medium,
+            reason: "keyword:${k.keyword}",
+        })
+    }
+
+    // 5. Preparation or follow-up right next to a client meeting.
+    if lead.category == "Preparation" || lead.category == "Follow-up" || in_meeting {
+        if adjacent_meeting(booked, t0, t1) is .Some(i) && booked[i].client is .Some(client) {
+            return .Some(Hit {
+                client: client.clone(), meeting: false, manual, source, confidence: .Low,
+                reason: "calendar_adjacent:${booked[i].title}",
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Report
+
+/// Passes `v` on, or refuses it when it is infinite or not a number. JSON has no way to write
+/// those, so they would come out as `null`.
+priv fn finite(v: f64) -> f64 fails { blood_tempo.core.Invalid } {
+    if !std.f64.is_finite(v) { fail blood_tempo.core.Invalid { message: "an amount in the report is too large" } }
+    v
+}
+
+priv fn check_hourly_cost(v: f64) fails { blood_tempo.core.Invalid } {
+    if !(v >= 0.0 && v <= MAX_HOURLY_COST_NOK) {
+        fail blood_tempo.core.Invalid { message: "\"hourlyCostNok\" must be a number from 0 to 1000000" }
+    }
+}
+
+priv fn check_amount(v: f64) fails { blood_tempo.core.Invalid } {
+    if !(v >= -MAX_AMOUNT_NOK && v <= MAX_AMOUNT_NOK) {
+        fail blood_tempo.core.Invalid { message: "\"amountNok\" must be a number of at most 1000000000000, above or below zero" }
+    }
+}
+
+priv fn nonzero(v: f64) -> Option<f64> { if v == 0.0 { .None } else { .Some(v) } }
+
+/// Splits a client's seconds over its sources, largest first. The last one takes what rounding
+/// leaves over.
+priv fn source_breakdown(sources: Map<str, i64>, total: i64) -> Map<str, i64> {
+    let rows = sources.entries()
+    rows.sort_by { a, b =>
+        let by_ms = std.Ord.cmp(b.1, a.1)
+        if by_ms == .Equal { std.text.cmp(a.0, b.0) } else { by_ms }
+    }
+    let out: Map<str, i64> = Map.new()
+    let used: i64 = 0
+    for i in 0..rows.len() {
+        let left = total - used
+        let secs = if i + 1 == rows.len() { left } else { std.num.min(left, round_ms(rows[i].1)) }
+        if secs > 0 {
+            out.insert(rows[i].0.clone(), secs)
+            used += secs
+        }
+    }
+    out
+}
+
+priv fn client_report(t: Tally, seconds: i64, hourly_cost: f64) -> ClientReport fails { blood_tempo.core.Invalid } {
+    let toggl = std.num.min(seconds, round_ms(t.toggl_ms))
+    let meeting = std.num.min(seconds, round_ms(t.meeting_ms))
+    let hours = seconds.to_f64() / 3600.0
+    let cost = finite(hours * hourly_cost)?
+    let amount = t.client.amount_nok
+    let priced = amount > 0.0
+    let margin_pct = if priced { finite(round1((amount - cost) / amount * 100.0))? } else { 0.0 }
+    ClientReport {
+        client_key: t.client.key.clone(),
+        company: if t.client.company.is_empty() { t.client.key.clone() } else { t.client.company.clone() },
+        deal_id: t.client.deal_id.clone(),
+        deal_name: t.client.deal_name.clone(),
+        stage: t.client.stage.clone(),
+        deal_count: if t.client.deal_count == 0 { .None } else { .Some(t.client.deal_count) },
+        deal_amount_nok: nonzero(amount),
+        attributed_seconds: seconds,
+        meeting_seconds: meeting,
+        deep_work_seconds: seconds - meeting,
+        toggl_seconds: toggl,
+        auto_seconds: seconds - toggl,
+        source_breakdown: source_breakdown(t.sources, seconds),
+        effective_hourly_rate_nok: if priced { nonzero(finite(round1(amount / hours))?) } else { .None },
+        estimated_cost_nok: nonzero(finite(round2(cost))?),
+        estimated_margin_nok: if priced { nonzero(finite(round2(amount - cost))?) } else { .None },
+        margin_pct: nonzero(margin_pct),
+        margin_health: margin_health(amount, margin_pct),
+        confidence: t.confidence.label(),
+        reasons: t.reasons.clone(),
+    }
+}
+
+/// Reconciles every source into one report.
+///
+/// Whole seconds are shared out by largest remainder, so `attributed + unattributed + internal +
+/// idle` is the covered time, rounded once. Where Go's result depends on map order (ties between
+/// clients or buckets, and the order costs are summed in), this always picks the same one.
+pub fn compute(input: Input) -> Report fails { blood_tempo.core.Invalid } {
+    let now_ms = blood_tempo.core.to_millis(input.now_ns)
+    let ctx = input.context.clone().unwrap_or(Context {})
+    check_hourly_cost(input.hourly_cost_override)?
+    check_hourly_cost(ctx.hourly_cost_nok)?
+    for c in ctx.clients { check_amount(c.amount_nok)? }
+    let hourly_cost = if input.hourly_cost_override > 0.0 {
+        input.hourly_cost_override
+    } else if ctx.hourly_cost_nok > 0.0 {
+        ctx.hourly_cost_nok
+    } else {
+        DEFAULT_HOURLY_COST_NOK
+    }
+    let booked = book_meetings(ctx, now_ms)
+    let segments = collect_segments(input, booked, now_ms)?
+    let bounds = boundaries(segments, booked, now_ms)
+    let totals = Totals { tally_at: Map.new(), spill_at: Map.new() }
+    let first_ms: i64 = 0
+    let last_ms: i64 = 0
+
+    for i in 1..bounds.len() {
+        let t0 = bounds[i - 1]
+        let t1 = bounds[i]
+        // The leading segment, and the leading one among those that hide private activity.
+        let lead: Option<u64> = .None
+        let private: Option<u64> = .None
+        for s in 0..segments.len() {
+            if segments[s].start_ms > t0 || segments[s].end_ms < t1 { continue }
+            if outranks(segments, s, lead) { lead = .Some(s) }
+            if segments[s].activity.redacted && outranks(segments, s, private) { private = .Some(s) }
+        }
+        let .Some(at) = lead else { continue }
+        let ms = t1 - t0
+        if first_ms == 0 || t0 < first_ms { first_ms = t0 }
+        last_ms = std.num.max(last_ms, t1)
+
+        // Private activity hides the whole slice, whatever else claims it.
+        if private is .Some(p) {
+            let shown = blood_tempo.redaction.Activity { label: segments[p].activity.label.clone(), redacted: true }
+            totals.add_unattributed(shown, segments[p].source, "redacted_private_context", ms)
+            continue
+        }
+        if segments[at].category == "Idle" {
+            totals.idle_ms += ms
+            continue
+        }
+        let meeting = overlapping_meeting(booked, t0, t1)
+        // An internal meeting settles the slice, unless the host points at a client.
+        let internal = meeting is .Some(m) && booked[m].internal
+        if internal && match_domain(ctx.clients, segments[at].activity.host).is_none() {
+            totals.internal_ms += ms
+            continue
+        }
+        if match_slice(ctx.clients, booked, segments[at], meeting, t0, t1) is .Some(hit) {
+            totals.add_client(hit, ms)
+        } else {
+            totals.add_unattributed(segments[at].activity, segments[at].source, "no_client_match", ms)
+        }
+    }
+
+    // Round every bucket together, so that nothing is gained or lost.
+    let buckets: Vec<(str, i64)> = []
+    for t in totals.tallies { buckets.push(("c:${t.client.key}", t.total_ms)) }
+    for s in totals.spills { buckets.push(("u:${s.key}", s.ms)) }
+    buckets.push(("sys:internal", totals.internal_ms))
+    buckets.push(("sys:idle", totals.idle_ms))
+    let seconds = apportion(buckets)
+
+    let clients: Vec<ClientReport> = []
+    let n = totals.tallies.len()
+    for i in 0..n {
+        if seconds[i] > 0 { clients.push(client_report(totals.tallies[i], seconds[i], hourly_cost)?) }
+    }
+    clients.sort_by { a, b =>
+        let by_secs = std.Ord.cmp(b.attributed_seconds, a.attributed_seconds)
+        let by_name = std.text.cmp(a.company, b.company)
+        if by_secs != .Equal { by_secs }
+        else if by_name != .Equal { by_name }
+        else { std.text.cmp(a.client_key, b.client_key) }
+    }
+    let unattributed: Vec<Bucket> = []
+    for i in 0..totals.spills.len() {
+        if seconds[n + i] <= 0 { continue }
+        unattributed.push(Bucket { seconds: seconds[n + i], ..totals.spills[i].bucket.clone() })
+    }
+    unattributed.sort_by { a, b =>
+        let by_secs = std.Ord.cmp(b.seconds, a.seconds)
+        let by_label = std.text.cmp(a.label, b.label)
+        if by_secs != .Equal { by_secs }
+        else if by_label != .Equal { by_label }
+        else { std.text.cmp("${a.app}|${a.host}|${a.reason}", "${b.app}|${b.host}|${b.reason}") }
+    }
+
+    let attributed: i64 = 0
+    let auto: i64 = 0
+    let deal_value: f64 = 0.0
+    let priced_cost: f64 = 0.0
+    let priced_hours: f64 = 0.0
+    for c in clients {
+        attributed += c.attributed_seconds
+        auto += c.auto_seconds
+        let amount = c.deal_amount_nok ?? 0.0
+        if amount > 0.0 {
+            let hours = c.attributed_seconds.to_f64() / 3600.0
+            deal_value += amount
+            priced_cost += hours * hourly_cost
+            priced_hours += hours
+        }
+    }
+    let unattributed_seconds: i64 = 0
+    for b in unattributed { unattributed_seconds += b.seconds }
+    let internal = seconds[seconds.len() - 2]
+    let idle = seconds[seconds.len() - 1]
+
+    let sources: Vec<str> = []
+    for s in segments { if !sources.contains(s.source) { sources.push(s.source.clone()) } }
+    sources.sort()
+
+    let work = attributed + unattributed_seconds
+    let priced = deal_value > 0.0
+    let has_window = first_ms > 0 && last_ms > 0
+    let feed = input.feed.clone().unwrap_or(Feed {})
+    Report {
+        schema: REPORT_SCHEMA.clone(),
+        generated_at: blood_tempo.core.format_seconds(input.now_ns),
+        window_start: if has_window { format_ms(first_ms) } else { "" },
+        window_end: if has_window { format_ms(last_ms) } else { "" },
+        producer: "omarchy-tempo",
+        sources,
+        workweek_revision: if feed.revision == 0 { .None } else { .Some(feed.revision) },
+        workweek_approved: if feed.approved { .Some(true) } else { .None },
+        workweek_feed_status: if input.feed.is_some() { "loaded" } else { "missing" },
+        hourly_cost_nok: hourly_cost,
+        total_seconds: work + internal,
+        attributed_seconds: attributed,
+        auto_attributed_seconds: auto,
+        manual_toggl_seconds: attributed - auto,
+        internal_seconds: internal,
+        idle_seconds: idle,
+        unattributed_seconds,
+        attribution_coverage_pct: if work > 0 { round1(attributed.to_f64() / work.to_f64() * 100.0) } else { 0.0 },
+        zero_manual_timer_pct: if attributed > 0 { round1(auto.to_f64() / attributed.to_f64() * 100.0) } else { 0.0 },
+        total_deal_value_nok: if priced { finite(round2(deal_value))? } else { 0.0 },
+        total_estimated_cost_nok: if priced { finite(round2(priced_cost))? } else { 0.0 },
+        total_estimated_margin_nok: if priced { finite(round2(deal_value - priced_cost))? } else { 0.0 },
+        blended_effective_rate_nok: if priced { finite(round1(deal_value / priced_hours))? } else { 0.0 },
+        blended_margin_pct: if priced { finite(round1((deal_value - priced_cost) / deal_value * 100.0))? } else { 0.0 },
+        clients,
+        unattributed,
+    }
+}
+
+priv fn format_ms(ms: i64) -> str { blood_tempo.core.format_seconds(ms * blood_tempo.core.NS_PER_MS) }

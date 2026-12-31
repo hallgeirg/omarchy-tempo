@@ -1,0 +1,418 @@
+/// Privacy rules for activity data, ported from `src/attribution.go`.
+///
+/// `sanitize` declares no `needs`, so the compiler rejects any version of it that reads a file,
+/// a clock or the environment. The package manifest rules out sockets and child processes.
+namespace blood_tempo.redaction
+
+pub const PRIVATE_APP_LABEL: str = "Private app"
+pub const REDACTED_BROWSER_LABEL: str = "Redacted browser activity"
+
+pub const SENSITIVE_HOSTS: [str; 16] = [
+    "gmail.com", "mail.google.com", "chat.google.com", "chatgpt.com", "claude.ai",
+    "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+    "teams.microsoft.com", "slack.com", "discord.com", "web.whatsapp.com",
+    "messenger.com", "proton.me", "protonmail.com", "mail.yahoo.com",
+]
+
+pub const SENSITIVE_WORDS: [str; 14] = [
+    "login", "log-in", "sign-in", "signin", "bankid", "nettbank",
+    "password", "payment", "checkout", "account", "auth", "oauth", "sso", "betaling",
+]
+
+pub const DENIED_APPS: [str; 26] = [
+    "com.1password", "com.agilebits", "com.bitwarden", "com.apple.keychainaccess",
+    "com.apple.passwords", "1password", "bitwarden", "keepassxc", "org.keepassxc",
+    "com.apple.mobilesms", "net.whatsapp", "desktop.whatsapp", "whatsapp",
+    "org.whispersystems.signal-desktop", "signal", "ru.keepcoder.telegram",
+    "com.tdesktop.telegram", "telegram", "org.telegram",
+    "com.apple.systempreferences", "com.apple.systemsettings",
+    "com.apple.loginwindow", "com.apple.screensaver",
+    "no.makemore.workweek.prototype", "workweek-discovery", "workweek discovery",
+]
+
+/// What may leave the privacy filter: the application, a non-sensitive host and a label.
+@derive(std.Eq, std.Show)
+pub struct Activity {
+    pub app: str = "",
+    pub host: str = "",
+    pub label: str = "",
+    pub redacted: bool = false,
+}
+
+/// One code point in lower case, for Latin, Greek and Cyrillic letters. `std` has no Unicode
+/// case tables. Other scripts are left alone, where Go would lower the few that have case.
+priv fn lower_char(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) { return c + 32 }
+    if c == 0x130 { return 0x69 }
+    if c == 0x178 { return 0xFF }
+    if (c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) || (c >= 0x1E00 && c <= 0x1E95)
+        || (c >= 0x1EA0 && c <= 0x1EFF) || (c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF)
+        || (c >= 0x4D0 && c <= 0x52F) {
+        return if c % 2 == 0 { c + 1 } else { c }
+    }
+    if (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E) {
+        return if c % 2 == 1 { c + 1 } else { c }
+    }
+    if c == 0x386 { return 0x3AC }
+    if c >= 0x388 && c <= 0x38A { return c + 37 }
+    if c == 0x38C { return 0x3CC }
+    if c == 0x38E || c == 0x38F { return c + 63 }
+    if c >= 0x391 && c <= 0x3AB && c != 0x3A2 { return c + 32 }
+    if c >= 0x400 && c <= 0x40F { return c + 80 }
+    if c >= 0x410 && c <= 0x42F { return c + 32 }
+    if c == 0x1E9E { return 0xDF }
+    // The Kelvin and Angstrom signs: without the first, "slac\u{212A}.com" would slip past the list.
+    if c == 0x212A { return 0x6B }
+    if c == 0x212B { return 0xE5 }
+    c
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() { std.text.push_scalar(mut out, lower_char(c)) }
+    out
+}
+
+/// `s` without leading or trailing Unicode white space, as Go's `strings.TrimSpace`.
+pub fn trim(s: str) -> str {
+    let first = s.len()
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if !std.text.is_whitespace(d.c) {
+            if at < first { first = at }
+            last = next
+        }
+        at = next
+    }
+    if first >= last { "" } else { s[first..last].clone() }
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 48 && b <= 57) }
+
+/// Whether `needle` stands in `haystack` as a word, ignoring case. Needles under three bytes
+/// never match.
+pub fn contains_word(haystack: str, needle: str) -> bool {
+    let h = lower(haystack)
+    let n = lower(trim(needle))
+    if n.len() < 3 { return false }
+    let from: u64 = 0
+    while true {
+        let start = h.find_from(n, from) catch { NotFound { .. } => return false }
+        let end = start + n.len()
+        let left = start == 0 || !is_word_byte(h.byte(start - 1))
+        let right = end == h.len() || !is_word_byte(h.byte(end))
+        if left && right { return true }
+        from = start + 1
+    }
+    false
+}
+
+priv fn cut_at_any(s: str, stops: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        for j in 0..stops.len() {
+            if s.byte(i) == stops.byte(j) { return s[0..i].clone() }
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn without_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}
+
+/// Digits for a port from 0 to 65535. Leading zeros are allowed, as in browsers.
+priv fn is_port(s: str) -> bool {
+    if s.is_empty() { return false }
+    let port: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+        port = port * 10 + (s.byte(i) - 48).to_u64()
+        // Stops here for every longer number too, so `port` can't overflow.
+        if port > 65_535 { return false }
+    }
+    true
+}
+
+/// Schemes that browsers accept with any number of slashes.
+priv const WEB_SCHEMES: [str; 6] = ["http", "https", "ws", "wss", "ftp", "file"]
+
+priv fn ascii_lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(ascii_lower_byte(s.byte(i))) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Whether `s`, before Unicode case conversion, is an RFC 3986 / WHATWG ASCII URL scheme.
+priv fn is_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = ascii_lower_byte(s.byte(0))
+    if first < 97 || first > 122 { return false }
+    for i in 1..s.len() {
+        let b = ascii_lower_byte(s.byte(i))
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46) {
+            return false
+        }
+    }
+    true
+}
+
+/// `s` after its `scheme://`, or all of `s` when it names no scheme. Browsers read `\` as `/`
+/// and accept web addresses with too few or too many slashes. Those give `.None`.
+priv fn without_scheme(s: str) -> Option<str> {
+    let end = cut_at_any(s, ":/\\?#@[%").len()
+    if end == 0 || end == s.len() || s.byte(end) != 58 { return .Some(s.clone()) }
+    let rest = s[end + 1..s.len()].clone()
+    let slashes: u64 = 0
+    while slashes < rest.len() && (rest.byte(slashes) == 47 || rest.byte(slashes) == 92) { slashes += 1 }
+    if slashes == 2 {
+        return if is_scheme(s[0..end]) { .Some(rest[2..rest.len()].clone()) } else { .None }
+    }
+    let scheme = ascii_lower(s[0..end])
+    let web = false
+    for known in WEB_SCHEMES { if scheme == known { web = true } }
+    // Without slashes this can still be a host and a port, as in "acme.no:443".
+    if web || slashes > 2 { .None } else { .Some(s.clone()) }
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) } else if b >= 97 && b <= 102 { .Some(b - 87) } else { .None }
+}
+
+/// Decodes `%HH` once, in lower-case text. `.None` for a broken escape or bytes that aren't UTF-8.
+priv fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 37 {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        if i + 2 >= s.len() { return .None }
+        let .Some(high) = hex_value(s.byte(i + 1)) else { return .None }
+        let .Some(low) = hex_value(s.byte(i + 2)) else { return .None }
+        out.push_byte(high * 16 + low)
+        i += 3
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Four decimal numbers from 0 to 255 without leading zeros.
+priv fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.byte(0) == 48) { return false }
+        let n: u64 = 0
+        for i in 0..p.len() {
+            if p.byte(i) < 48 || p.byte(i) > 57 { return false }
+            n = n * 10 + (p.byte(i) - 48).to_u64()
+        }
+        if n > 255 { return false }
+    }
+    true
+}
+
+/// The number of 16-bit pieces in one side of an IPv6 address, `.None` when it is malformed. An
+/// IPv4 address counts as two pieces, and may only stand last in the address.
+priv fn ipv6_pieces(s: str, ends_address: bool) -> Option<u64> {
+    if s.is_empty() { return .Some(0) }
+    let parts = s.split(":")
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if ends_address && i + 1 == parts.len() && is_ipv4(p) { return .Some(count + 2) }
+        if p.is_empty() || p.len() > 4 { return .None }
+        for j in 0..p.len() { if hex_value(p.byte(j)).is_none() { return .None } }
+        count += 1
+    }
+    .Some(count)
+}
+
+/// Whether browsers accept `s`, in lower case, between the brackets of an IPv6 host.
+priv fn is_ipv6(s: str) -> bool {
+    let gap = s.find("::") catch { NotFound { .. } => return ipv6_pieces(s, true) == .Some(8) }
+    // A second "::" leaves an empty piece behind, which `ipv6_pieces` refuses.
+    let .Some(head) = ipv6_pieces(s[0..gap], false) else { return false }
+    let .Some(tail) = ipv6_pieces(s[gap + 2..s.len()], true) else { return false }
+    head + tail < 8
+}
+
+/// Whether browsers read `host` as an IPv4 address, valid or not: its last label is a number.
+priv fn ends_in_number(host: str) -> bool {
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1].clone()
+    let hex = last.starts_with("0x")
+    if hex { last = last[2..last.len()].clone() }
+    for i in 0..last.len() {
+        let .Some(digit) = hex_value(last.byte(i)) else { return false }
+        if !hex && digit > 9 { return false }
+    }
+    hex || !last.is_empty()
+}
+
+/// The letters outside ASCII that a host may have: Latin, Greek and Cyrillic ones that browsers
+/// accept and keep as they are. Browsers drop some other characters, turn some into ASCII and
+/// refuse some by rules that need tables `std` doesn't have, so a host with one can't be judged.
+priv const HOST_LETTERS: [(u32, u32); 18] = [
+    (0xC0, 0xD6), (0xD8, 0xF6), (0xF8, 0x131), (0x134, 0x13E), (0x141, 0x148), (0x14A, 0x17E),
+    (0x180, 0x1C3), (0x1CD, 0x1F0), (0x1F4, 0x24F), (0x386, 0x386), (0x388, 0x38A), (0x38C, 0x38C),
+    (0x38E, 0x3A1), (0x3A3, 0x3CE), (0x400, 0x481), (0x48A, 0x52F), (0x1E00, 0x1E99), (0x1E9C, 0x1EFF),
+]
+
+/// Letters, digits, `.`, `-` and `_`.
+priv fn is_host_char(c: u32) -> bool {
+    if c < 128 { return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 }
+    for range in HOST_LETTERS { if c >= range.0 && c <= range.1 { return true } }
+    false
+}
+
+/// Whether `s`, a label without its `xn--`, is Punycode (RFC 3492) for a name with at least one
+/// letter outside ASCII, all of them in `HOST_LETTERS` and in lower case.
+priv fn is_punycode(s: str) -> bool {
+    let at: u64 = 0
+    let length: u64 = 0
+    if s.contains("-") {
+        length = std.text.rfind(s, "-") catch { NotFound { .. } => 0 }
+        if length == 0 { return false }
+        at = length + 1
+    }
+    if at == s.len() { return false }
+    let code: u64 = 128
+    let bias: u64 = 72
+    let i: u64 = 0
+    while at < s.len() {
+        let before = i
+        let weight: u64 = 1
+        let k: u64 = 36
+        while true {
+            if at == s.len() { return false }
+            let b = s.byte(at).to_u64()
+            at += 1
+            let digit = if b >= 97 && b <= 122 { b - 97 } else if b >= 48 && b <= 57 { b - 22 } else { return false }
+            i += digit * weight
+            // Far above what a real name needs, and far below what overflows.
+            if i > 0xFFFF_FFFF { return false }
+            let limit = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+            if digit < limit { break }
+            weight *= 36 - limit
+            if weight > 0xFFFF_FFFF { return false }
+            k += 36
+        }
+        length += 1
+        let delta = if before == 0 { i / 700 } else { (i - before) / 2 }
+        delta += delta / length
+        bias = 0
+        while delta > 455 {
+            delta /= 35
+            bias += 36
+        }
+        bias += 36 * delta / (delta + 38)
+        code += i / length
+        if code > 0x10_FFFF { return false }
+        let c = code.to_u32()
+        if !is_host_char(c) || lower_char(c) != c { return false }
+        i = i % length + 1
+    }
+    true
+}
+
+/// The host in a URL or bare host name, as a browser would resolve it.
+///
+/// `.Some("")` means that there is nothing to keep: no input, or a name without a dot such as
+/// `localhost`. `.None` means that the text can't be read safely, and then nobody knows which
+/// site it was. `sanitize` treats that as sensitive.
+///
+/// Go cuts at the first `:` and compares the rest as it stands. It therefore misses
+/// `https://me:token@mail.google.com`, `https://%6dail.google.com` and `https://mail.google.com\x`.
+/// Trims only ASCII spaces, tabs, CR and LF. Unicode spaces such as U+00A0 invalidate a URL
+/// authority in browsers, so `normalize_host` must see and reject them.
+priv fn trim_ascii_ws(s: str) -> str {
+    std.text.trim_bytes(s, { b => b == 32 || b == 9 || b == 10 || b == 13 })
+}
+
+pub fn normalize_host(raw: str) -> Option<str> {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() { return .Some("") }
+    let .Some(after_scheme) = without_scheme(trimmed) else { return .None }
+    let s = lower(after_scheme)
+    s = cut_at_any(s, "/\\?#")
+    // Browsers refuse a user name or a port in a file URL.
+    let is_file = ascii_lower(trimmed).starts_with("file:")
+    if s.contains("@") {
+        if is_file { return .None }
+        let at = std.text.rfind(s, "@") catch { NotFound { .. } => 0 }
+        s = s[at + 1..s.len()].clone()
+    }
+    if s.starts_with("[") {
+        let close = s.find("]") catch { NotFound { .. } => return .None }
+        let port = s[close + 1..s.len()].clone()
+        let address = s[1..close].clone()
+        if !is_ipv6(address) { return .None }
+        if !port.is_empty() && (is_file || !port.starts_with(":") || !is_port(port[1..port.len()])) { return .None }
+        // An IPv6 address names no site, so there is nothing to keep.
+        return .Some("")
+    }
+    let name = cut_at_any(s, ":")
+    // An empty port is refused too: "https://https://acme.no" leaves "https:" here.
+    if name.len() < s.len() && (is_file || !is_port(s[name.len() + 1..s.len()])) { return .None }
+    let .Some(decoded) = percent_decode(name) else { return .None }
+    let host = lower(decoded)
+    if host.is_empty() { return .None }
+    for c in host.chars() { if !is_host_char(c) { return .None } }
+    // One dot at the end changes nothing for a browser. Short, octal and hexadecimal forms of an
+    // IPv4 address work there, but here they are as unreadable as the invalid ones.
+    let rooted = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    if ends_in_number(rooted) && !is_ipv4(rooted) { return .None }
+    for label in rooted.split(".") {
+        if label.starts_with("xn--") && !is_punycode(label[4..label.len()]) { return .None }
+    }
+    host = std.text.trim_bytes(without_prefix(host, "www."), { b => b == 46 })
+    if host.contains(".") { .Some(host) } else { .Some("") }
+}
+
+/// Whether `host` is `domain` or a subdomain of it.
+pub fn host_matches(host: str, domain: str) -> bool {
+    if host.is_empty() || domain.is_empty() { return false }
+    host == domain || host.ends_with(".$domain")
+}
+
+pub fn is_sensitive_host(host: str) -> bool {
+    let h = lower(trim(host))
+    if h.is_empty() { return false }
+    for denied in SENSITIVE_HOSTS { if host_matches(h, denied) { return true } }
+    for word in SENSITIVE_WORDS { if h.contains(word) { return true } }
+    false
+}
+
+pub fn is_denied_app(app: str) -> bool {
+    let a = lower(trim(app))
+    if a.is_empty() { return false }
+    for prefix in DENIED_APPS { if a.starts_with(prefix) { return true } }
+    false
+}
+
+/// Applies the privacy rules to one observation. A denied app loses its name, host and label. A
+/// sensitive or unreadable host loses the host and the label, which often holds the page title.
+///
+/// `redacted: true` on the way in says that the source hid something, not that it hid enough. The
+/// host always goes, and the label stays only when it is one of the two placeholders.
+pub fn sanitize(raw: Activity) -> Activity {
+    if is_denied_app(raw.app) {
+        return Activity { label: PRIVATE_APP_LABEL.clone(), redacted: true }
+    }
+    if !raw.redacted && normalize_host(raw.host) is .Some(host) && !is_sensitive_host(host) {
+        return Activity { app: raw.app.clone(), host, label: raw.label.clone() }
+    }
+    let label = if raw.redacted && raw.label == PRIVATE_APP_LABEL { PRIVATE_APP_LABEL } else { REDACTED_BROWSER_LABEL }
+    Activity { app: raw.app.clone(), label: label.clone(), redacted: true }
+}
