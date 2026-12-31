@@ -250,6 +250,38 @@ pub fn split_days(tz: time.TimeZone, start_ns: i64, end_ns: i64) -> Vec<DaySegme
     out
 }
 
+/// The whole seconds to show for each of one entry's `segments`, counted up to `now_ns`. For every
+/// date they add up to what `daily` counts for the entry.
+///
+/// A date that comes back has two segments, and rounding each one down could lose a second. The
+/// seconds left over go to the largest fractions, and to the earlier segment in a tie.
+pub fn counted_seconds(segments: Vec<DaySegment>, now_ns: i64) -> Vec<i64> {
+    let spans = segments.map { s => std.num.max(std.num.min(s.end_ns, now_ns) - s.start_ns, 0) }
+    let out = spans.map { ns => ns / NS_PER_SEC }
+    let by_day: Map<i64, Vec<u64>> = Map.new()
+    for i in 0..segments.len() {
+        let day = std.time.days_from_civil(segments[i].day)
+        let same = by_day.get_cloned(day) ?? []
+        same.push(i)
+        by_day.insert(day, same)
+    }
+    for row in by_day.entries() {
+        let total: i64 = 0
+        let shown: i64 = 0
+        for i in row.1 {
+            total += spans[i]
+            shown += out[i]
+        }
+        for _ in shown..whole_seconds(total) {
+            let best = row.1[0]
+            // What a segment still lacks. It is negative once the segment has its extra second.
+            for i in row.1 { if spans[i] - out[i] * NS_PER_SEC > spans[best] - out[best] * NS_PER_SEC { best = i } }
+            out[best] += 1
+        }
+    }
+    out
+}
+
 priv fn days_since_monday(d: std.time.Date) -> i64 {
     match std.time.weekday(d) {
         .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6,
@@ -258,6 +290,7 @@ priv fn days_since_monday(d: std.time.Date) -> i64 {
 
 /// Go's `daily`: seconds per local date for the last seven days, and since Monday. Time after
 /// `now_ns` never counts. The totals are sums of `split_days` segments, so the two always agree.
+/// `counted_seconds` divides the same whole seconds between the segments.
 pub fn daily(tz: time.TimeZone, entries: Vec<Entry>, now_ns: i64) -> Daily fails { Invalid } {
     let today = std.time.days_from_civil(date_at(tz, now_ns))
     let monday = today - days_since_monday(std.time.civil_from_days(today))

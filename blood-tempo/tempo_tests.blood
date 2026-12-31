@@ -158,6 +158,36 @@ test "a date that comes back after clocks turn back gets its own time" {
     }
 }
 
+test "segments of a date that comes back share out its whole seconds" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        // The first minute of 1 November is cut to 0.1 s, and 59.9 s follow when the date returns.
+        let out = blood_tempo.split_day(r#"{"timezone":"America/St_Johns","now":"2009-11-01T12:00:00Z","entries":[{"start":"2009-11-01T02:30:59.9Z","duration":3600}]}"#)?
+        assert out.contains("{\"day\":\"2009-10-31\",\"seconds\":3540},{\"day\":\"2009-11-01\",\"seconds\":60}")
+        assert out.contains("\"end\":\"2009-11-01T02:31:00Z\",\"durationNs\":100000000,\"countedSeconds\":0}")
+        assert out.contains("\"end\":\"2009-11-01T03:30:00Z\",\"durationNs\":3540000000000,\"countedSeconds\":3540}")
+        assert out.contains("\"end\":\"2009-11-01T03:30:59.9Z\",\"durationNs\":59900000000,\"countedSeconds\":60}")
+
+        let tz = zone("America/St_Johns")?
+        // Start, whole seconds, now, and the seconds shown for each segment.
+        let cases: Vec<(str, i64, str, [i64; 3])> = [
+            ("2009-11-01T02:30:59.9Z", 3600, "2009-11-01T12:00:00Z", [0, 3540, 60]),
+            // A tie goes to the earlier segment.
+            ("2009-11-01T02:30:59.5Z", 3600, "2009-11-01T12:00:00Z", [1, 3540, 59]),
+            ("2009-11-01T02:30:59.2Z", 3600, "2009-11-01T12:00:00Z", [1, 3540, 59]),
+            // Whole seconds stay as they are, and nothing after `now` counts.
+            ("2009-11-01T02:30:00Z", 3660, "2009-11-01T12:00:00Z", [60, 3540, 60]),
+            ("2009-11-01T02:30:59.9Z", 3600, "2009-11-01T03:30:00.5Z", [0, 3540, 0]),
+            ("2009-11-01T02:30:59.9Z", 3600, "2009-11-01T02:41:00.7Z", [0, 600, 0]),
+        ]
+        for c in cases {
+            let from = at(c.0)?
+            let got = blood_tempo.core.counted_seconds(blood_tempo.core.split_days(tz, from, from + c.1 * NS), at(c.2)?)
+            assert got == c.3.to_vec()
+        }
+        assert blood_tempo.core.counted_seconds([], 0) == []
+    }
+}
+
 test "clocks that jump from before midnight to after it start the date at the jump" {
     provide { std.sys.SystemFs } {
         // Toronto went from 23:30 on 30 March 1919 to 00:30 on 31 March.
@@ -238,19 +268,51 @@ test "property: daily totals are the split segments added up by date" {
     provide { std.sys.SystemFs } {
         let zones: Vec<time.TimeZone> = [zone("America/St_Johns")?, zone("Africa/Cairo")?, zone("America/Havana")?, zone("Europe/Oslo")?]
         let bases: Vec<i64> = [at("2009-10-30T00:00:00Z")?, at("2026-04-22T00:00:00Z")?, at("2026-03-06T00:00:00Z")?, at("2026-10-23T00:00:00Z")?]
-        verify.property(seed: 2608, trials: 300) { mut t =>
+        let rollback = at("2009-11-01T03:30:00Z")?
+        verify.property(seed: 2608, trials: 600) { mut t =>
             let z = t.pick(zones.len())
-            let start = bases[z] + t.int_span(0, 4 * 24 * HOUR) * NS
-            let secs = t.int_span(0, 3 * 24 * HOUR)
-            let now = start + t.int_span(1, 6 * 24 * HOUR) * NS
-            let got = try { blood_tempo.core.daily(zones[z], [entry(start, secs)], now)? } catch { blood_tempo.core.Invalid { .. } => return false }
-            let parts = blood_tempo.core.split_days(zones[z], start, std.num.min(start + secs * NS, now))
-            let ok = got.days.len() == 7
-            for d in got.days {
-                let want: i64 = 0
-                for p in parts { if p.day == d.day { want += p.duration_ns() / NS } }
-                ok = ok && d.seconds == want
+            // Half the runs start near the hour that St. John's goes through twice.
+            let near = t.bool()
+            if near { z = 0 }
+            // One run in four has whole seconds only. The others have fractions down to 1 ns.
+            let whole = t.pick(4) == 0
+            let entries: Vec<blood_tempo.core.Entry> = []
+            let latest = bases[z]
+            for _ in 0..1 + t.pick(3) {
+                let start = if near { rollback - t.int_span(0, 2 * HOUR) * NS } else { bases[z] + t.int_span(0, 4 * 24 * HOUR) * NS }
+                if !whole { start += [1i64, 100_000_000, 500_000_000, t.int_span(0, NS - 1)][t.pick(4)] }
+                entries.push(entry(start, if t.pick(5) == 0 { -1 } else { t.int_span(0, if near { 3 * HOUR } else { 3 * 24 * HOUR }) }))
+                latest = std.num.max(latest, start)
             }
+            let now = latest + t.int_span(0, if near { 3 * HOUR } else { 2 * 24 * HOUR }) * NS + if whole { 0 } else { t.int_span(0, NS - 1) }
+            let got = try { blood_tempo.core.daily(zones[z], entries, now)? } catch { blood_tempo.core.Invalid { .. } => return false }
+            let ok = got.days.len() == 7
+            let today = std.time.days_from_civil(blood_tempo.core.date_at(zones[z], now))
+            let shown: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+            for e in entries {
+                let stop = blood_tempo.core.stop_ns(e, now) catch { blood_tempo.core.Invalid { .. } => return false }
+                let parts = blood_tempo.core.split_days(zones[z], e.start_ns, stop)
+                let counted = blood_tempo.core.counted_seconds(parts, now)
+                ok = ok && counted.len() == parts.len()
+                for i in 0..parts.len() {
+                    // Never more than one second away from the segment's own length up to `now`.
+                    let span = std.num.max(std.num.min(parts[i].end_ns, now) - parts[i].start_ns, 0)
+                    let extra = counted[i] - span / NS
+                    ok = ok && counted[i] >= 0 && (extra == 0 || (extra == 1 && span % NS != 0))
+                    if whole { ok = ok && extra == 0 }
+                    let seen = false
+                    for d in 0..got.days.len() {
+                        if got.days[d].day == parts[i].day {
+                            shown[d] += counted[i]
+                            seen = true
+                        }
+                    }
+                    // `daily` has every date up to today. While the clocks have put the date back,
+                    // the later date they left isn't there yet.
+                    ok = ok && (seen || std.time.days_from_civil(parts[i].day) > today)
+                }
+            }
+            for d in 0..got.days.len() { ok = ok && got.days[d].seconds == shown[d] }
             ok
         }
     }
@@ -315,6 +377,45 @@ test "a host is read as a browser reads it before the list is applied" {
         let got = clean("Chrome", c.0, "Private title")
         if c.1 == "mail.google.com" { assert got == .{ app: "Chrome", label: "Redacted browser activity", redacted: true } }
         else { assert got == .{ app: "Chrome", host: c.1.clone(), label: "Private title" } }
+    }
+}
+
+test "ports and addresses are checked as browsers check them" {
+    let good: Vec<(str, str)> = [
+        ("https://example.com:65535", "example.com"), ("https://example.com:0/", "example.com"),
+        ("https://example.com:000000000000000000000443/", "example.com"),
+        ("https://[::1]/", ""), ("https://[::]/", ""), ("https://[2001:db8::1]:8443/", ""), ("https://[2001:DB8::1]:65535", ""),
+        ("https://[::ffff:192.0.2.1]/", ""), ("https://[1:2:3:4:5:6:7:8]/", ""), ("https://[1:2:3:4:5:6:7::]/", ""),
+        ("https://[::2:3:4:5:6:7:8]/", ""), ("https://[1:2:3:4:5:6:192.0.2.1]/", ""), ("https://me@[fe80::1]/", ""), ("file://[::1]/x", ""),
+        ("https://192.0.2.1/", "192.0.2.1"), ("http://192.0.2.1.:8080/", "192.0.2.1"), ("https://1.2.3.4.no", "1.2.3.4.no"),
+        ("https://0x.no", "0x.no"), ("https://acme.0xg", "acme.0xg"), ("file://acme.no/x", "acme.no"),
+        ("https://xn--blbr-roah.no", "xn--blbr-roah.no"), ("https://XN--Mller-KVA.no/", "xn--mller-kva.no"),
+        ("https://xn--e1afmkfd.xn--80akhbyknj4f", "xn--e1afmkfd.xn--80akhbyknj4f"),
+    ]
+    for c in good {
+        assert blood_tempo.redaction.normalize_host(c.0) == .Some(c.1.clone())
+        assert clean("Chrome", c.0, "Title") == .{ app: "Chrome", host: c.1.clone(), label: "Title" }
+    }
+    for bad in [
+        "https://example.com:65536", "https://example.com:99999", "https://example.com:999999999999999999999",
+        "https://example.com:18446744073709551617", "https://example.com:+80", "https://example.com:-1", "https://example.com:8 0",
+        "https://example.com:80:80", "example.com:65536",
+        "https://[face]/", "https://[]/", "https://[:]/", "https://[:::]/", "https://[::1::2]/", "https://[1::2::3]/", "https://[gggg::1]/",
+        "https://[1:2:3:4:5:6:7]/", "https://[1:2:3:4:5:6:7:8:9]/", "https://[1:2:3:4::5:6:7:8]/", "https://[::1:2:3:4:5:6:7:8]/",
+        "https://[1:2:3:4:5:6:7:8::]/", "https://[12345::1]/", "https://[1:]/", "https://[:1]/", "https://[::1:]/", "https://[:1::2]/",
+        "https://[::ffff:999.0.0.1]/", "https://[::256.0.0.1]/", "https://[::1.2.3]/", "https://[::1.2.3.4.5]/", "https://[::1.2.3.04]/",
+        "https://[::1.2..4]/", "https://[::1.2.3.4:5]/", "https://[1.2.3.4::1]/", "https://[1.2.3.4]/", "https://[1:2:3:4:5:6:7:1.2.3.4]/",
+        "https://[::1.2.3.+4]/", "https://[::1%25eth0]/", "https://[::1]x/", "https://[::1]]/", "https://[[::1]]/", "https://[::1", "https://::1]/",
+        "https://[::1]:/", "https://[::1]:65536/", "https://[::1]:x/", "https://[::1]80/", "https://x[::1]/", "https://%5B::1%5D/",
+        "https://256.0.0.1/", "https://1.2.3/", "https://1.2.3.4.5/", "https://01.2.3.4/", "https://0x7f.0.0.1/", "https://acme.123/",
+        "https://acme.0x/", "https://www.1.2.3.4/", "https://.1.2.3.4/", "https://1.2.3.%34%35%36/",
+        "https://acme|x.no", "https://acme^.no", "https://<acme>.no", "https://acme%7F.no", "https://acme%25.no",
+        "file://acme.no:80/x", "file://me@acme.no/x", "file://[::1]:80/x",
+        "https://xn--.no", "https://xn--a.no", "https://xn--gmail-.com", "https://xn---x.no", "https://acme.xn--99999999999999999999",
+        "https://\u{301}acme.no", "https://acme\u{378}.no", "https://\u{5D0}1a.no",
+    ] {
+        assert blood_tempo.redaction.normalize_host(bad).is_none()
+        assert clean("Chrome", bad, "Private title") == .{ app: "Chrome", label: "Redacted browser activity", redacted: true }
     }
 }
 

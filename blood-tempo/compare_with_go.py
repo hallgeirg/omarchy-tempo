@@ -9,6 +9,7 @@ ones. Nothing in ../src changes. Python 3.9+, standard library only.
 import argparse
 import copy
 import datetime
+import ipaddress
 import json
 import os
 import random
@@ -566,6 +567,43 @@ def redact_fixtures():
         "https://me:token@acme.no:8443/x",
         "[::1",
         "[2001:db8::1]:443",
+        "https://example.com:65535",
+        "https://example.com:65536",
+        "https://example.com:000443/",
+        "https://example.com:999999999999999999999",
+        "https://[2001:db8::1]:8443/",
+        "https://[2001:db8::1]:65536/",
+        "https://[::ffff:192.0.2.1]/",
+        "https://[::ffff:999.0.0.1]/",
+        "https://[1:2:3:4:5:6:7::]/",
+        "https://[1:2:3:4:5:6:7:8:9]/",
+        "https://[1:2:3:4::5:6:7:8]/",
+        "https://[face]/",
+        "https://[]/",
+        "https://[:::]/",
+        "https://[::1::2]/",
+        "https://[gggg::1]/",
+        "https://[::1%25eth0]/",
+        "https://[::1]x/",
+        "https://192.0.2.1/x",
+        "https://192.0.2.1./x",
+        "https://256.0.0.1/",
+        "https://1.2.3.4.5/",
+        "https://01.2.3.4/",
+        "https://0x7f.0.0.1/",
+        "https://acme.123/",
+        "https://acme.0x/",
+        "https://acme.0xg/",
+        "file://acme.no/x",
+        "file://acme.no:80/x",
+        "file://me@acme.no/x",
+        "https://acme|x.no",
+        "https://xn--blbr-roah.no/",
+        "https://xn--a.no/",
+        "https://xn--gmail-.com/",
+        "https://\u0301acme.no/",
+        "https://\u05d01a.no/",
+        "https://\u65e5\u672c.jp/",
     ]
     apps = [
         "com.google.Chrome",
@@ -591,7 +629,7 @@ def redact_fixtures():
         + [0x212A, 0x212B]
     )
     # The others are read as something else by a browser, and Blood hides those hosts.
-    letters = [c for c in letters if c in (0x212A, 0x212B) or not folds_in_browser(chr(c))]
+    letters = [c for c in letters if c in (0x212A, 0x212B) or is_host_letter(chr(c))]
     host = "x" + "".join(chr(c) for c in letters) + ".no"
     yield Case(
         f"lower case: {len(letters)} Latin, Greek and Cyrillic letters",
@@ -729,12 +767,32 @@ def random_redact(rng, count):
 # Differences the port makes on purpose
 
 
-def folds_in_browser(char):
-    """Whether a browser would drop this character from a host, or read it as other characters."""
-    return ord(char) > 127 and (
-        unicodedata.normalize("NFKC", char.lower()) != unicodedata.normalize("NFC", char.lower())
-        or unicodedata.category(char)[0] not in "LMN"
+def is_host_letter(char):
+    """Whether this is a Latin, Greek or Cyrillic letter that browsers keep as it is in a host."""
+    code = ord(char)
+    return (
+        (0xC0 <= code < 0x250 or 0x386 <= code < 0x3CF or 0x400 <= code < 0x530 or 0x1E00 <= code < 0x1F00)
+        and unicodedata.category(char)[0] == "L"
+        and unicodedata.normalize("NFKC", char.lower()) == unicodedata.normalize("NFC", char.lower())
     )
+
+
+def is_punycode(text):
+    """Whether `text`, a label after its "xn--", stands for a name with a letter outside ASCII."""
+    if text.rfind("-") == 0:
+        return False
+    try:
+        name = text.encode("ascii").decode("punycode")
+    except (UnicodeError, OverflowError):
+        return False
+    return not name.isascii() and all(c.isascii() or (is_host_letter(c) and c == c.lower()) for c in name)
+
+
+def is_ip(kind, text):
+    try:
+        return bool(kind(text))
+    except ValueError:
+        return False
 
 
 def safe_host(raw):
@@ -746,23 +804,33 @@ def safe_host(raw):
     if not text:
         return ""
     match = re.match(r"([^:/\\?#@\[%]+):([/\\]*)", text)
+    in_file = bool(match) and match.group(1).lower() == "file"
     if match:
         web = match.group(1).lower() in ("http", "https", "ws", "wss", "ftp", "file")
         if len(match.group(2)) == 2:
             text = text[match.end() :]
         elif web or match.group(2)[2:]:
             return None
-    authority = re.split(r"[/\\?#]", text)[0].rpartition("@")[2]
-    if re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:[0-9]+)?", authority):
-        return ""
-    match = re.fullmatch(r"([^:]+)(:[0-9]+)?", authority)
-    if not match or re.search(r"%(?![0-9A-Fa-f]{2})", match.group(1)):
+    _, user, authority = re.split(r"[/\\?#]", text)[0].rpartition("@")
+    match = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[^:\[]+)(?::0*([0-9]{1,5}))?", authority)
+    if not match or int(match.group(2) or 0) > 65535 or (in_file and (user or match.group(2))):
+        return None
+    if match.group(1).startswith("["):
+        return "" if is_ip(ipaddress.IPv6Address, match.group(1)[1:-1]) else None
+    if re.search(r"%(?![0-9A-Fa-f]{2})", match.group(1)):
         return None
     try:
-        host = urllib.parse.unquote(match.group(1), errors="strict").replace("\u212a", "k")
+        host = urllib.parse.unquote(match.group(1), errors="strict")
     except UnicodeDecodeError:
         return None
-    if any(folds_in_browser(c) if ord(c) > 127 else not re.match(r"[\w.-]", c) for c in host):
+    # The Kelvin and Angstrom signs are a "k" and an "å" everywhere, also in Go.
+    host = host.replace("\u212a", "k").replace("\u212b", "å")
+    if not all(re.match(r"[\w.-]", c) if c.isascii() else is_host_letter(c) for c in host):
+        return None
+    labels = (host[:-1] if host.endswith(".") else host).lower().split(".")
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]) and not is_ip(ipaddress.IPv4Address, ".".join(labels)):
+        return None
+    if not all(is_punycode(label[4:]) for label in labels if label.startswith("xn--")):
         return None
     return host
 
@@ -814,13 +882,14 @@ def known_differences():
     for what, host in (
         ("an escaped letter in a sensitive host", "https://%6dail.google.com/path"),
         ("a backslash after a sensitive host", "https://mail.google.com\\path"),
+        ("a port that no browser accepts", "https://example.com:65536"),
     ):
         row = [activity(base, 0, 30, "Chrome", host, "Offer to Acme", "Research")]
         yield (
             what + ": Go keeps the page title",
             Case("spelling", "redact", row),
             lambda out: (out[0].get("browserHost", ""), out[0]["label"]),
-            (host.split("/")[2], "Offer to Acme"),
+            (host.split("/")[2].split(":")[0], "Offer to Acme"),
             ("", REDACTED_BROWSER),
         )
     row = activity(base, 0, 30, "Chrome", "acme.no", "Offer to Acme", "Research", hostRedacted=True)
@@ -848,6 +917,19 @@ def known_differences():
         [0, 3660],
         [3540, 120],
     )
+    entries = [{"id": 1, "start": "2009-11-01T02:30:59.9Z", "duration": 3600}]
+    yield (
+        "the same hour from a fraction of a second: Go has one segment, and Blood's 0 + 60 make its total",
+        Case(
+            "fraction", "split-day", {"timezone": "America/St_Johns", "now": "2009-11-01T12:00:00Z", "entries": entries}
+        ),
+        lambda out: (
+            out["days"][-1]["seconds"],
+            [s["countedSeconds"] for s in out["entries"][0]["segments"] if s["day"] == "2009-11-01"],
+        ),
+        (3600, [3600]),
+        (60, [0, 60]),
+    )
     for zone, start, now, what, want_go in (
         ("Africa/Cairo", "2026-04-23T10:00:00Z", "2026-04-26T10:00:00Z", "counts one hour twice", 49),
         ("America/Havana", "2026-03-07T15:00:00Z", "2026-03-10T15:00:00Z", "drops one hour", 47),
@@ -869,14 +951,13 @@ def known_differences():
 def child_env(work):
     """The environment for every Go process, which may write only inside `work`.
 
-    The module cache is read where it is. GOPROXY=off keeps Go from adding to it.
+    That includes the module cache, since Go unpacks modules and creates lock files in it.
+    -modcacherw lets the directory be deleted afterwards, since Go otherwise makes it read-only.
     """
     env = dict(os.environ)
-    gopath = env.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
     env.update(
-        GOMODCACHE=env.get("GOMODCACHE") or str(Path(gopath) / "pkg/mod"),
         GOENV="off",
-        GOFLAGS="-mod=readonly",
+        GOFLAGS="-mod=readonly -modcacherw",
         GOPROXY="off",
         GOTOOLCHAIN="local",
     )
@@ -885,6 +966,7 @@ def child_env(work):
         ("GOTMPDIR", "go-tmp"),
         ("GOCACHE", "go-cache"),
         ("GOPATH", "go-path"),
+        ("GOMODCACHE", "gomodcache"),
         ("HOME", "home"),
         ("XDG_CACHE_HOME", "home/.cache"),
         ("XDG_CONFIG_HOME", "home/.config"),
@@ -893,6 +975,29 @@ def child_env(work):
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
     return env
+
+
+def seed_module_cache(go_sum, target):
+    """Copies the downloads that `go_sum` lists from the caller's module cache to `target`.
+
+    Go unpacks them there and checks them against go.sum. The caller's cache is only read.
+    """
+    gopath = os.environ.get("GOPATH", "").split(os.pathsep)[0] or str(Path.home() / "go")
+    source = Path(os.environ.get("GOMODCACHE") or Path(gopath) / "pkg/mod")
+    for line in go_sum.read_text(encoding="utf-8").splitlines():
+        module, version, _ = line.split()
+        only_mod = version.endswith("/go.mod")
+        # The cache writes an upper-case letter as "!" and the lower-case one.
+        folder, name = (
+            re.sub("[A-Z]", lambda m: "!" + m.group().lower(), text) for text in (module, version.split("/")[0])
+        )
+        folder = Path("cache/download") / folder / "@v"
+        for suffix in (".mod",) if only_mod else (".info", ".zip"):
+            # copyfile leaves the permissions behind, so a read-only source is no problem.
+            if (source / folder / (name + suffix)).is_file():
+                (target / folder).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(str(source / folder / (name + suffix)), str(target / folder / (name + suffix)))
+    return source
 
 
 def find_go(explicit):
@@ -926,11 +1031,15 @@ def build_harness(go, work):
             shutil.copyfile(str(path), str(package / path.name))
     (package / "parity_test.go").write_text(HARNESS, encoding="utf-8")
     binary = work / "go-harness"
+    env = child_env(work)
+    modules = seed_module_cache(package / "go.sum", Path(env["GOMODCACHE"]))
     command = [go, "test", "-c", "-buildvcs=false", "-trimpath", "-o", str(binary), "."]
-    result = subprocess.run(command, cwd=str(package), env=child_env(work), capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=str(package), env=env, capture_output=True, text=True, check=False)
     if result.returncode:
         raise SystemExit(
-            "cannot build the Go harness (are the modules in src/go.sum downloaded?):\n" + result.stdout + result.stderr
+            f"cannot build the Go harness (are the modules in src/go.sum downloaded to {modules}?):\n"
+            + result.stdout
+            + result.stderr
         )
     return binary
 

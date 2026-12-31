@@ -24,7 +24,7 @@ priv struct SegmentOut {
     start: str,
     end: str,
     duration_ns: i64,
-    /// Whole seconds up to `now`, as the daily totals count them.
+    /// Whole seconds up to `now`. For each date they add up to the daily total.
     counted_seconds: i64,
 }
 
@@ -119,13 +119,16 @@ pub fn split_day(text: str) -> str
     for e in entries {
         let stop = blood_tempo.core.stop_ns(e, now_ns)?
         let segments: Vec<SegmentOut> = []
-        for s in blood_tempo.core.split_days(tz, e.start_ns, stop) {
+        let parts = blood_tempo.core.split_days(tz, e.start_ns, stop)
+        let counted = blood_tempo.core.counted_seconds(parts, now_ns)
+        for i in 0..parts.len() {
+            let s = parts[i]
             segments.push(SegmentOut {
                 day: std.time.format_date(s.day),
                 start: std.time.format_rfc3339(std.time.Timestamp { ns: s.start_ns }),
                 end: std.time.format_rfc3339(std.time.Timestamp { ns: s.end_ns }),
                 duration_ns: s.duration_ns(),
-                counted_seconds: blood_tempo.core.overlap(e, s.start_ns, std.num.min(s.end_ns, now_ns), now_ns)?,
+                counted_seconds: counted[i],
             })
         }
         rows.push(EntryOut {
