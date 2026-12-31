@@ -1,0 +1,189 @@
+/// Privacy rules for activity data, ported from `src/attribution.go`.
+///
+/// `sanitize` declares no `needs`, so the compiler rejects any version of it that reads a file,
+/// a clock or the environment. The package manifest rules out sockets and child processes.
+namespace blood_tempo.redaction
+
+pub const PRIVATE_APP_LABEL: str = "Private app"
+pub const REDACTED_BROWSER_LABEL: str = "Redacted browser activity"
+
+pub const SENSITIVE_HOSTS: [str; 16] = [
+    "gmail.com", "mail.google.com", "chat.google.com", "chatgpt.com", "claude.ai",
+    "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+    "teams.microsoft.com", "slack.com", "discord.com", "web.whatsapp.com",
+    "messenger.com", "proton.me", "protonmail.com", "mail.yahoo.com",
+]
+
+pub const SENSITIVE_WORDS: [str; 14] = [
+    "login", "log-in", "sign-in", "signin", "bankid", "nettbank",
+    "password", "payment", "checkout", "account", "auth", "oauth", "sso", "betaling",
+]
+
+pub const DENIED_APPS: [str; 26] = [
+    "com.1password", "com.agilebits", "com.bitwarden", "com.apple.keychainaccess",
+    "com.apple.passwords", "1password", "bitwarden", "keepassxc", "org.keepassxc",
+    "com.apple.mobilesms", "net.whatsapp", "desktop.whatsapp", "whatsapp",
+    "org.whispersystems.signal-desktop", "signal", "ru.keepcoder.telegram",
+    "com.tdesktop.telegram", "telegram", "org.telegram",
+    "com.apple.systempreferences", "com.apple.systemsettings",
+    "com.apple.loginwindow", "com.apple.screensaver",
+    "no.makemore.workweek.prototype", "workweek-discovery", "workweek discovery",
+]
+
+/// What may leave the privacy filter: the application, a non-sensitive host and a label.
+@derive(std.Eq, std.Show)
+pub struct Activity {
+    pub app: str = "",
+    pub host: str = "",
+    pub label: str = "",
+    pub redacted: bool = false,
+}
+
+/// One code point in lower case, for Latin, Greek and Cyrillic letters. `std` has no Unicode
+/// case tables. Other scripts are left alone, where Go would lower the few that have case.
+priv fn lower_char(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) { return c + 32 }
+    if c == 0x130 { return 0x69 }
+    if c == 0x178 { return 0xFF }
+    if (c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) || (c >= 0x1E00 && c <= 0x1E95)
+        || (c >= 0x1EA0 && c <= 0x1EFF) || (c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF)
+        || (c >= 0x4D0 && c <= 0x52F) {
+        return if c % 2 == 0 { c + 1 } else { c }
+    }
+    if (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E) {
+        return if c % 2 == 1 { c + 1 } else { c }
+    }
+    if c == 0x386 { return 0x3AC }
+    if c >= 0x388 && c <= 0x38A { return c + 37 }
+    if c == 0x38C { return 0x3CC }
+    if c == 0x38E || c == 0x38F { return c + 63 }
+    if c >= 0x391 && c <= 0x3AB && c != 0x3A2 { return c + 32 }
+    if c >= 0x400 && c <= 0x40F { return c + 80 }
+    if c >= 0x410 && c <= 0x42F { return c + 32 }
+    if c == 0x1E9E { return 0xDF }
+    // The Kelvin and Angstrom signs: without the first, "slac\u{212A}.com" would slip past the list.
+    if c == 0x212A { return 0x6B }
+    if c == 0x212B { return 0xE5 }
+    c
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() { std.text.push_scalar(mut out, lower_char(c)) }
+    out
+}
+
+/// `s` without leading or trailing Unicode white space, as Go's `strings.TrimSpace`.
+pub fn trim(s: str) -> str {
+    let first = s.len()
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if !std.text.is_whitespace(d.c) {
+            if at < first { first = at }
+            last = next
+        }
+        at = next
+    }
+    if first >= last { "" } else { s[first..last].clone() }
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 48 && b <= 57) }
+
+/// Whether `needle` stands in `haystack` as a word, ignoring case. Needles under three bytes
+/// never match.
+pub fn contains_word(haystack: str, needle: str) -> bool {
+    let h = lower(haystack)
+    let n = lower(trim(needle))
+    if n.len() < 3 { return false }
+    let from: u64 = 0
+    while true {
+        let start = h.find_from(n, from) catch { NotFound { .. } => return false }
+        let end = start + n.len()
+        let left = start == 0 || !is_word_byte(h.byte(start - 1))
+        let right = end == h.len() || !is_word_byte(h.byte(end))
+        if left && right { return true }
+        from = start + 1
+    }
+    false
+}
+
+priv fn cut_at_any(s: str, stops: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        for j in 0..stops.len() {
+            if s.byte(i) == stops.byte(j) { return s[0..i].clone() }
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn without_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}
+
+/// The host in a URL or bare host name, or `""` when there is none.
+///
+/// One deliberate difference from Go: `user:token@` before the host is dropped first. Go cuts at
+/// the first `:`, so it misses the sensitive host in `https://me:token@mail.google.com` and keeps
+/// the name in `https://me.token@example.com`.
+pub fn normalize_host(raw: str) -> str {
+    let s = lower(trim(raw))
+    s = without_prefix(s, "https://")
+    s = without_prefix(s, "http://")
+    s = cut_at_any(s, "/?#")
+    if s.contains("@") {
+        let at = std.text.rfind(s, "@") catch { NotFound { .. } => 0 }
+        s = s[at + 1..s.len()].clone()
+    }
+    s = cut_at_any(s, ":")
+    s = without_prefix(s, "www.")
+    s = std.text.trim_bytes(s, { b => b == 46 })
+    if !s.contains(".") || s.contains(" ") || s.contains("\t") || s.contains("\n") { return "" }
+    s
+}
+
+/// Whether `host` is `domain` or a subdomain of it.
+pub fn host_matches(host: str, domain: str) -> bool {
+    if host.is_empty() || domain.is_empty() { return false }
+    host == domain || host.ends_with(".$domain")
+}
+
+pub fn is_sensitive_host(host: str) -> bool {
+    let h = lower(trim(host))
+    if h.is_empty() { return false }
+    for denied in SENSITIVE_HOSTS { if host_matches(h, denied) { return true } }
+    for word in SENSITIVE_WORDS { if h.contains(word) { return true } }
+    false
+}
+
+pub fn is_denied_app(app: str) -> bool {
+    let a = lower(trim(app))
+    if a.is_empty() { return false }
+    for prefix in DENIED_APPS { if a.starts_with(prefix) { return true } }
+    false
+}
+
+/// Applies the privacy rules to one observation. A denied app loses its name, host and label. A
+/// sensitive host loses the host and the label, which often holds the page title.
+///
+/// `redacted: true` on the way in is kept, and its label is trusted: the source has already
+/// filtered it.
+pub fn sanitize(raw: Activity) -> Activity {
+    if is_denied_app(raw.app) {
+        return Activity { label: PRIVATE_APP_LABEL.clone(), redacted: true }
+    }
+    let host = normalize_host(raw.host)
+    if is_sensitive_host(host) {
+        return Activity {
+            app: raw.app.clone(),
+            label: REDACTED_BROWSER_LABEL.clone(),
+            redacted: true,
+        }
+    }
+    Activity { app: raw.app.clone(), host, label: raw.label.clone(), redacted: raw.redacted }
+}

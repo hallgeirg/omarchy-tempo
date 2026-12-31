@@ -1,0 +1,232 @@
+/// Time entries and local calendar days, ported from `src/core.go`.
+///
+/// Every function here is pure: the clock reading and the time zone are arguments.
+namespace blood_tempo.core
+
+pub const NS_PER_SEC: i64 = 1_000_000_000
+pub const NS_PER_MS: i64 = 1_000_000
+pub const SECS_PER_DAY: i64 = 86_400
+
+/// Instants outside this range (about 1681 to 2258) are refused, so that adding a week or a
+/// calendar day can't overflow the nanosecond count.
+pub const MAX_INSTANT_NS: i64 = 9_100_000_000_000_000_000
+
+/// Input that is well-formed JSON but not a usable time entry, activity or instant.
+@derive(std.Eq, std.Show)
+pub struct Invalid { pub message: str }
+
+/// A Toggl time entry. `duration` is whole seconds; a negative one marks a running timer.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub id: i64 = 0,
+    pub description: str = "",
+    pub workspace: i64 = 0,
+    pub wid: i64 = 0,
+    pub project: Option<i64> = .None,
+    pub pid: Option<i64> = .None,
+    pub start_ns: i64,
+    pub duration: i64,
+    pub deleted: bool = false,
+}
+
+/// The part of `[start_ns, end_ns)` that falls on the local calendar date `day`.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct DaySegment {
+    pub day: std.time.Date,
+    pub start_ns: i64,
+    pub end_ns: i64,
+}
+
+pub fn DaySegment.duration_ns(s: DaySegment) -> i64 { s.end_ns - s.start_ns }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct DayTotal { pub day: std.time.Date, pub seconds: i64 }
+
+/// The last seven local days, oldest first, and the week so far from Monday.
+@derive(std.Eq, std.Show)
+pub struct Daily { pub days: Vec<DayTotal>, pub week_seconds: i64 }
+
+/// What one Toggl sync leaves in the cache: entries newest first, and the running one.
+@derive(std.Eq, std.Show)
+pub struct Merged { pub entries: Vec<Entry>, pub current: Option<Entry> }
+
+// ---------------------------------------------------------------------------
+// Instants
+
+pub fn check_instant(ns: i64) -> i64 fails { Invalid } {
+    if ns > MAX_INSTANT_NS || ns < -MAX_INSTANT_NS {
+        fail Invalid { message: "instant is outside the supported range" }
+    }
+    ns
+}
+
+pub fn parse_instant(s: str) -> i64 fails { Invalid } {
+    let t = std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => fail Invalid { message: "not an RFC 3339 timestamp" }
+    }
+    check_instant(t.ns)?
+}
+
+/// UTC at second precision, as Go's `t.UTC().Format(time.RFC3339)` writes it.
+pub fn format_seconds(ns: i64) -> str {
+    let secs = std.i64.div_floor(ns, NS_PER_SEC)
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs * NS_PER_SEC })
+}
+
+pub fn to_millis(ns: i64) -> i64 { std.i64.div_floor(ns, NS_PER_MS) }
+
+/// Go's `int64(d.Seconds())`: through `f64`, then cut towards zero.
+pub fn whole_seconds(ns: i64) -> i64 {
+    let secs = ns / NS_PER_SEC
+    let rest = ns % NS_PER_SEC
+    (secs.to_f64() + rest.to_f64() / 1_000_000_000.0).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Entries
+
+/// Reads one Toggl entry. Absent and `null` fields take Go's zero values, except `start`,
+/// which is required.
+pub fn Entry.from_cursor(c: std.json.Cursor) -> Entry fails { std.json.Bad, Invalid } {
+    let .Some(start) = c.opt_str("start")? else {
+        fail Invalid { message: "time entry has no start" }
+    }
+    Entry {
+        id: c.i64_or("id", 0)?,
+        description: c.str_or("description", "")?,
+        workspace: c.i64_or("workspace_id", 0)?,
+        wid: c.i64_or("wid", 0)?,
+        project: c.opt_i64("project_id")?,
+        pid: c.opt_i64("pid")?,
+        start_ns: parse_instant(start)?,
+        duration: c.i64_or("duration", 0)?,
+        deleted: c.opt_field("server_deleted_at")?.is_some(),
+    }
+}
+
+/// Fills the current field names from Toggl's older `wid` and `pid`.
+pub fn normalize(move e: Entry) -> Entry {
+    let workspace = if e.workspace == 0 { e.wid } else { e.workspace }
+    let project = if e.project.is_none() { e.pid } else { e.project }
+    Entry { workspace, project, ..e }
+}
+
+/// Seconds tracked so far. A running entry counts up to `now_ns`; nothing is negative.
+pub fn elapsed(e: Entry, now_ns: i64) -> i64 {
+    if e.duration < 0 {
+        std.num.max(0, whole_seconds(now_ns - e.start_ns))
+    } else {
+        e.duration
+    }
+}
+
+/// Where the entry ends. Fails when start plus duration leaves the supported range.
+pub fn stop_ns(e: Entry, now_ns: i64) -> i64 fails { Invalid } {
+    let span = std.i64.checked_mul(elapsed(e, now_ns), NS_PER_SEC) catch {
+        std.Overflow { .. } => fail Invalid { message: "time entry duration is too long" }
+    }
+    let stop = std.i64.checked_add(e.start_ns, span) catch {
+        std.Overflow { .. } => fail Invalid { message: "time entry duration is too long" }
+    }
+    check_instant(stop)?
+}
+
+/// Whole seconds of the entry inside `[begin_ns, end_ns)`.
+pub fn overlap(e: Entry, begin_ns: i64, end_ns: i64, now_ns: i64) -> i64 fails { Invalid } {
+    let begin = std.num.max(begin_ns, e.start_ns)
+    let end = std.num.min(end_ns, stop_ns(e, now_ns)?)
+    if end <= begin { 0 } else { whole_seconds(end - begin) }
+}
+
+/// A timer can only start in a known workspace (`Client.start` in Go).
+pub fn check_startable(e: Entry) fails { Invalid } {
+    if e.workspace == 0 { fail Invalid { message: "Choose a workspace before starting" } }
+}
+
+/// Go's `Client.snapshot` without its HTTP calls: normalizes, drops deleted and repeated
+/// entries, finds the running one and sorts newest first.
+pub fn merge_entries(raw: Vec<Entry>) -> Merged {
+    let seen: Set<i64> = Set.new()
+    let entries: Vec<Entry> = []
+    let current: Option<Entry> = .None
+    for item in raw {
+        let e = normalize(item.clone())
+        if e.deleted || !seen.insert(e.id) { continue }
+        if e.duration < 0 { current = .Some(e.clone()) }
+        entries.push(move e)
+    }
+    entries.sort_by { a, b => std.Ord.cmp(b.start_ns, a.start_ns) }
+    Merged { entries, current }
+}
+
+// ---------------------------------------------------------------------------
+// Local days
+
+pub fn date_at(tz: time.TimeZone, ns: i64) -> std.time.Date {
+    let secs = std.i64.div_floor(ns, NS_PER_SEC)
+    let local = secs + tz.offset_at(secs).offset_secs.to_i64()
+    std.time.civil_from_days(std.i64.div_floor(local, SECS_PER_DAY))
+}
+
+/// The first instant of a local calendar date.
+///
+/// It is midnight, unless the clocks skip it. In Cairo or Havana the spring change starts at
+/// 00:00, so the day begins at 01:00. Where midnight happens twice, the day begins at the first.
+pub fn day_start(tz: time.TimeZone, day: std.time.Date) -> i64 {
+    let local = std.time.days_from_civil(day) * SECS_PER_DAY
+    let zone = match tz.resolve_local(local) {
+        .Unique(z) => z,
+        .Ambiguous { earlier, .. } => earlier,
+        .Gap { before, .. } => before,
+    }
+    (local - zone.offset_secs.to_i64()) * NS_PER_SEC
+}
+
+/// The day whose `[day_start(d), day_start(d + 1))` holds `ns`. It differs from `date_at` only
+/// where clocks turn back across midnight, which would otherwise put a date on the list twice.
+priv fn day_holding(tz: time.TimeZone, ns: i64) -> std.time.Date {
+    let day = date_at(tz, ns)
+    while day_start(tz, day) > ns { day = std.time.add_days(day, -1) }
+    while day_start(tz, std.time.add_days(day, 1)) <= ns { day = std.time.add_days(day, 1) }
+    day
+}
+
+/// Cuts `[start_ns, end_ns)` at every local day boundary. The segments touch, are never empty,
+/// and add up to exactly `end_ns - start_ns`.
+pub fn split_days(tz: time.TimeZone, start_ns: i64, end_ns: i64) -> Vec<DaySegment> {
+    let out: Vec<DaySegment> = []
+    let at = start_ns
+    while at < end_ns {
+        let day = day_holding(tz, at)
+        let next = day_start(tz, std.time.add_days(day, 1))
+        let end = std.num.min(next, end_ns)
+        out.push(DaySegment { day, start_ns: at, end_ns: end })
+        at = end
+    }
+    out
+}
+
+priv fn days_since_monday(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6,
+    }
+}
+
+/// Go's `daily`: seconds per local day for the last seven days, and since Monday. Time after
+/// `now_ns` never counts.
+pub fn daily(tz: time.TimeZone, entries: Vec<Entry>, now_ns: i64) -> Daily fails { Invalid } {
+    let today = date_at(tz, now_ns)
+    let monday = day_start(tz, std.time.add_days(today, -days_since_monday(today)))
+    let days: Vec<DayTotal> = []
+    for i: i64 in 0..7 {
+        let day = std.time.add_days(today, i - 6)
+        let begin = day_start(tz, day)
+        let end = std.num.min(day_start(tz, std.time.add_days(day, 1)), now_ns)
+        let seconds: i64 = 0
+        for e in entries { seconds += overlap(e, begin, end, now_ns)? }
+        days.push(DayTotal { day, seconds })
+    }
+    let week_seconds: i64 = 0
+    for e in entries { week_seconds += overlap(e, monday, now_ns, now_ns)? }
+    Daily { days, week_seconds }
+}

@@ -1,0 +1,238 @@
+/// Command line for the Tempo core: JSON in, JSON out, nothing written to disk.
+namespace blood_tempo
+
+/// The most input one command reads.
+pub const MAX_INPUT_BYTES: u64 = 67_108_864
+
+pub const USAGE: str = """
+usage: tempo-blood COMMAND [FILE]
+
+  split-day   seconds per local day, and each time entry cut at local midnight
+  redact      apply the privacy rules to one activity or a list of them
+  attribute   build an attribution-report/1 from local sources
+  selftest    check this binary against known answers
+
+FILE is JSON. Without it, or with "-", the command reads standard input.
+"""
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SegmentOut {
+    day: str,
+    start: str,
+    end: str,
+    duration_ns: i64,
+    /// Whole seconds up to `now`, as the daily totals count them.
+    counted_seconds: i64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EntryOut { id: i64, elapsed_seconds: i64, duration_ns: i64, segments: Vec<SegmentOut> }
+
+@derive(std.Json)
+priv struct DayOut { day: str, seconds: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SplitOut {
+    timezone: str,
+    now: str,
+    days: Vec<DayOut>,
+    week_seconds: i64,
+    @std.Json(omit_empty: true) current_id: Option<i64>,
+    entries: Vec<EntryOut>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SampleOut {
+    @std.Json(omit_empty: true) start: str,
+    @std.Json(omit_empty: true) end: str,
+    @std.Json(omit_empty: true) app: str,
+    @std.Json(omit_empty: true) browser_host: str,
+    @std.Json(omit_empty: true) host_redacted: Option<bool>,
+    @std.Json(omit_empty: true) label: str,
+    category: str,
+}
+
+@derive(std.Json)
+priv struct Check { name: str, ok: bool }
+
+@derive(std.Json)
+priv struct SelftestOut { ok: bool, checks: Vec<Check> }
+
+/// `now` from the input when it's there, so that a run can be repeated, else the clock.
+priv fn now_of(c: std.json.Cursor) -> i64 needs { std.sys.Clock } fails { std.json.Bad, blood_tempo.core.Invalid } {
+    match c.opt_str("now")? {
+        .Some(s) => blood_tempo.core.parse_instant(s)?,
+        .None => std.sys.Clock.wall().ns,
+    }
+}
+
+/// `{ timezone, now, raw, entries }` to daily totals and day segments. With `raw: true` the
+/// entries come straight from Toggl and are merged as Tempo's sync does it.
+pub fn split_day(text: str) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.json.Bad, blood_tempo.core.Invalid, time.TzError, std.sys.IoError } {
+    let c = std.json.Cursor.new(text)
+    let now_ns = now_of(c)?
+    let timezone = c.str_or("timezone", "UTC")?
+    let tz = time.load_system(timezone)?
+    let entries: Vec<blood_tempo.core.Entry> = []
+    if c.opt_field("entries")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) { entries.push(blood_tempo.core.Entry.from_cursor(x)?) }
+    }
+    let current_id: Option<i64> = .None
+    if c.bool_or("raw", false)? {
+        let merged = blood_tempo.core.merge_entries(entries)
+        current_id = merged.current.map { move e => e.id }
+        entries = merged.entries
+    }
+    let daily = blood_tempo.core.daily(tz, entries, now_ns)?
+    let days: Vec<DayOut> = []
+    for d in daily.days { days.push(DayOut { day: std.time.format_date(d.day), seconds: d.seconds }) }
+    let rows: Vec<EntryOut> = []
+    for e in entries {
+        let stop = blood_tempo.core.stop_ns(e, now_ns)?
+        let segments: Vec<SegmentOut> = []
+        for s in blood_tempo.core.split_days(tz, e.start_ns, stop) {
+            segments.push(SegmentOut {
+                day: std.time.format_date(s.day),
+                start: std.time.format_rfc3339(std.time.Timestamp { ns: s.start_ns }),
+                end: std.time.format_rfc3339(std.time.Timestamp { ns: s.end_ns }),
+                duration_ns: s.duration_ns(),
+                counted_seconds: blood_tempo.core.overlap(e, s.start_ns, std.num.min(s.end_ns, now_ns), now_ns)?,
+            })
+        }
+        rows.push(EntryOut {
+            id: e.id,
+            elapsed_seconds: blood_tempo.core.elapsed(e, now_ns),
+            duration_ns: stop - e.start_ns,
+            segments,
+        })
+    }
+    std.json.encode(SplitOut {
+        timezone,
+        now: std.time.format_rfc3339(std.time.Timestamp { ns: now_ns }),
+        days,
+        week_seconds: daily.week_seconds,
+        current_id,
+        entries: rows,
+    })
+}
+
+/// One activity, filtered as `tempo track` filters it before writing its log.
+priv fn redact_one(c: std.json.Cursor) -> SampleOut fails { std.json.Bad, blood_tempo.core.Invalid } {
+    let start = c.str_or("start", "")?
+    let end = c.str_or("end", "")?
+    if !start.is_empty() || !end.is_empty() {
+        if blood_tempo.core.parse_instant(end)? <= blood_tempo.core.parse_instant(start)? {
+            fail blood_tempo.core.Invalid { message: "activity end must be after start" }
+        }
+    }
+    let safe = blood_tempo.redaction.sanitize(blood_tempo.attribution.activity_from(c)?)
+    let category = c.str_or("category", "")?
+    if blood_tempo.redaction.trim(category).is_empty() { category = "Unclassified" }
+    SampleOut {
+        start,
+        end,
+        app: safe.app,
+        browser_host: safe.host,
+        host_redacted: if safe.redacted { .Some(true) } else { .None },
+        label: safe.label,
+        category,
+    }
+}
+
+/// One activity object, or an array of them. The answer has the same shape.
+pub fn redact(text: str) -> str fails { std.json.Bad, blood_tempo.core.Invalid } {
+    let c = std.json.Cursor.new(text)
+    if c.kind()? != .Array { return std.json.encode(redact_one(c)?) }
+    let out: Vec<SampleOut> = []
+    while c.next_elem()? is .Some(x) { out.push(redact_one(x)?) }
+    std.json.encode(out)
+}
+
+pub fn attribute(text: str) -> str
+    needs { std.sys.Clock }
+    fails { std.json.Bad, blood_tempo.core.Invalid } {
+    let c = std.json.Cursor.new(text)
+    let now_ns = now_of(c)?
+    std.json.encode(blood_tempo.attribution.compute(blood_tempo.attribution.Input.from_cursor(c, now_ns)?)?)
+}
+
+priv const SAMPLE_ATTRIBUTION: str = r#"{"now":"2026-12-12T13:00:00Z",
+"feed":{"schema":"workweek-attribution-feed/1","intervals":[
+{"startMs":1797066000000,"endMs":1797069600000,"category":"Research","source":"observed","browserHost":"app.acme.no"},
+{"startMs":1797069600000,"endMs":1797070200000,"category":"Research","source":"observed","browserHost":"login.dnb.no","label":"Account 1234"}]},
+"context":{"schema":"startside-attribution-context/1","clients":[{"clientKey":"acme-as","company":"Acme AS","domains":["acme.no"],"amountNok":100000}]}}"#
+
+/// Known answers from the Go tests, run against the zone files on this machine.
+priv fn selftest() -> SelftestOut
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.json.Bad, blood_tempo.core.Invalid, time.TzError, std.sys.IoError } {
+    let checks: Vec<Check> = []
+    let spring = split_day(r#"{"timezone":"Europe/Oslo","now":"2026-03-30T09:00:00Z","entries":[{"start":"2026-03-28T23:00:00Z","duration":86400}]}"#)?
+    checks.push(Check { name: "Oslo has a 23 hour day in March 2026", ok: spring.contains("{\"day\":\"2026-03-29\",\"seconds\":82800},{\"day\":\"2026-03-30\",\"seconds\":3600}") })
+    let autumn = split_day(r#"{"timezone":"Europe/Oslo","now":"2026-10-26T09:00:00Z","entries":[{"start":"2026-10-24T22:00:00Z","duration":90000}]}"#)?
+    checks.push(Check { name: "Oslo has a 25 hour day in October 2026", ok: autumn.contains("{\"day\":\"2026-10-25\",\"seconds\":90000}") })
+
+    let safe = redact(r#"{"app":"Chrome","browserHost":"https://me:s3cret@mail.google.com/inbox","label":"Offer to Acme"}"#)?
+    checks.push(Check { name: "a sensitive host loses host, label and token", ok: safe == r#"{"app":"Chrome","hostRedacted":true,"label":"Redacted browser activity","category":"Unclassified"}"# })
+
+    let report = attribute(SAMPLE_ATTRIBUTION)?
+    checks.push(Check { name: "an hour on a client site is attributed", ok: report.contains("\"attributedSeconds\":3600,\"autoAttributedSeconds\":3600") })
+    checks.push(Check { name: "a bank login stays unattributed and unnamed", ok: report.contains("\"unattributedSeconds\":600") && !report.contains("dnb") && !report.contains("1234") })
+
+    SelftestOut { ok: !checks.any { c => !c.ok }, checks }
+}
+
+priv fn read_input(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if args.len() > 1 && args[1] != "-" { return std.sys.Fs.read_text(args[1])? }
+    std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES)?.to_str()?
+}
+
+/// Runs one command and returns the exit status: 0 for an answer, 1 for a failed selftest, 2 for
+/// wrong usage.
+pub fn run(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.json.Bad, blood_tempo.core.Invalid, time.TzError, std.sys.IoError, std.Malformed } {
+    if args.is_empty() || args.len() > 2 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let command = args[0].clone()
+    if command == "selftest" && args.len() == 1 {
+        let result = selftest()?
+        std.sys.Stdio.write_out("${std.json.format_pretty(std.json.encode(result))?}\n")?
+        return if result.ok { 0 } else { 1 }
+    }
+    let answer = if command == "split-day" { split_day(read_input(args)?)? }
+        else if command == "redact" { redact(read_input(args)?)? }
+        else if command == "attribute" { attribute(read_input(args)?)? }
+        else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    std.sys.Stdio.write_out("${std.json.format_pretty(answer)?}\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    // Messages name a field, a zone problem or a path. They never repeat activity data.
+    let problem = try { return run(std.os.args())? } catch {
+        std.json.Bad { field, .. } => "invalid JSON input${in_field(field)}",
+        blood_tempo.core.Invalid { message } => message,
+        time.TzError { kind, .. } => "cannot use that time zone ($kind)",
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+        std.Malformed { .. } => "input is not valid UTF-8",
+    }
+    std.sys.Stdio.eprintln("tempo-blood: $problem")
+    2
+}
+
+priv fn in_field(field: Option<str>) -> str {
+    match field { .Some(name) => " at \"$name\"", .None => "" }
+}

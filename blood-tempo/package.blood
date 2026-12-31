@@ -1,0 +1,10 @@
+Package {
+    name: "blood_tempo"
+    version: "0.1.0"
+    entry: "blood_tempo.main"
+    // The ceiling the compiler enforces. `.Net` and `.Process` are absent on purpose:
+    // activity data can be read and printed, never sent and never handed to another program.
+    caps: [.Fs, .Clock, .Env, .Stdio]
+    deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
